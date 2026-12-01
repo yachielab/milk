@@ -268,7 +268,7 @@ module Placement
         return query_mappings_list,unmapped_groups_list
     end
 
-    function recompute_backbone(reference_pathlist,query_mappings_list,unmapped_groups_list,output_dir,label,stage,ids_pathlist)
+    function recompute_backbone(reference_pathlist,query_mappings_list,unmapped_groups_list,output_dir,label,stage,ids_pathlist;reference_stage=stage)
         """
         New tree levels, bottom-up: each reference node's members plus the query objects mapped to it, and the unmapped
         groups as new nodes. write_tree_level recomputes centroid, size, spread and radius (existing nodes keep their stage,
@@ -283,7 +283,9 @@ module Placement
                 push!(groups[reference_id],query_id)
             end
             merge!(groups,unmapped_groups_list[index])
-            node_stage_dict = isfile(reference_path) ? load_milk_group_information(reference_path).stage : Dict{String,Int}()
+            # existing nodes keep their stage: from the level's binaries, else (de novo tree without binaries) reference_stage
+            node_stage_dict = isfile(reference_path) ? load_milk_group_information(reference_path).stage :
+                              Dict(id => reference_stage for id in keys(groups) if !haskey(unmapped_groups_list[index],id))
 
             # written as .tmp, moved once every iteration is written (old levels stay intact if this fails midway)
             tmp_ids_path = replace(tree_level_path(output_dir,label,iteration),r"\.ids$" => ".tmp.ids")
@@ -338,7 +340,8 @@ module Placement
         query_mappings_list,unmapped_groups_list = place_query_objects_to_reference(reference_pathlist,reference_leaves_pathlist,query_ids,X_query,query_label,rng;partition_size=partition_size)
         placement_metadata_path = joinpath(output_dir,"$(label).$(query_label).placement.tsv")
         write_query_metadata(placement_metadata_path,query_mappings_list,unmapped_groups_list,query_ids)
-        recompute_backbone(reference_pathlist,query_mappings_list,unmapped_groups_list,output_dir,label,stage,vcat(reference_leaves_pathlist,[query_ids_path]))
+        reference_stage = minimum(values(load_milk_group_information(first(reference_leaves_pathlist)).stage)) # stage of a de novo reference
+        recompute_backbone(reference_pathlist,query_mappings_list,unmapped_groups_list,output_dir,label,stage,vcat(reference_leaves_pathlist,[query_ids_path]);reference_stage=reference_stage)
         return query_mappings_list,unmapped_groups_list
     end
 end

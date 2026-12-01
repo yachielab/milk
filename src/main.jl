@@ -195,9 +195,41 @@ function main()
         recursion_time = round(time()-recursion_start,digits=2)
 
         # leaves: the input objects of iteration 0 (placement onto this tree reads them)
-        symlink_milk_files(milk_input_path,leaves_path(output_dir,label,replace(basename(milk_input_path),r"\.ids$" => "")))
+        symlink_milk_files(milk_input_path,leaves_path(milk_output_dir,label,replace(basename(milk_input_path),r"\.ids$" => "")))
+
+        #= Incremental MILK
+        Each later stage is placed onto the tree of the stage before it; every stage's tree goes to <output-dir>/stage_XXXXXXXX
+        =#
+        placement_time = 0.0
         if !isnothing(stages_path)
-            error("Incremental MILK is being rewritten on top of placement; stages after $(initial_stage) are not placed yet.")
+            placement_start = time()
+            reference_dir = milk_output_dir
+            for line in collect(eachline(stages_path))[2:end]
+                fields = split(line,'\t')
+                stage = parse(Int,fields[1])
+                stage_input_path = String(fields[2])
+                query_label = replace(basename(stage_input_path),r"\.ids$" => "")
+                stage_dir = joinpath(output_dir,"stage_$(lpad(stage,8,'0'))")
+                @info "Incremental MILK: placing stage $(stage) ($(fields[3]) objects) onto the tree of stage $(stage-1)"
+                flush(stdout)
+
+                reference_leaves_pathlist = sort(glob("$(label).leaves.*.ids",reference_dir))
+                placement(reference_dir,stage_dir,label,stage_input_path,reference_leaves_pathlist;query_label=query_label,stage=stage,seed=args["seed"],partition_size=args["partition-size"])
+                for reference_leaves_path in reference_leaves_pathlist
+                    symlink_milk_files(reference_leaves_path,joinpath(stage_dir,basename(reference_leaves_path)))
+                end
+                symlink_milk_files(stage_input_path,leaves_path(stage_dir,label,query_label))
+
+                # earlier stage: with --keep-intermediate-files its tree is reconstructed and kept whole; otherwise only its groups files stay
+                if args["keep-intermediate-files"]
+                    args["skip-reconstruction"] || hierarchical_reconstruction(reference_dir)
+                else
+                    final_cleanup(reference_dir)
+                end
+                reference_dir = stage_dir
+            end
+            milk_output_dir = reference_dir # the last stage holds the complete tree
+            placement_time = round(time()-placement_start,digits=2)
         end
 
         reconstruction_start = time()
@@ -205,11 +237,13 @@ function main()
             @info "Skipping cell hierarchy reconstruction."
         else
             @info "Reconstructing hierarchical graph..."
-            hierarchical_reconstruction(output_dir)
+            hierarchical_reconstruction(milk_output_dir)
+            if milk_output_dir != output_dir # incremental: the complete tree at <output-dir>/output
+                symlink(joinpath(milk_output_dir,"output"),joinpath(output_dir,"output"))
+            end
         end
         reconstruction_time = round(time()-reconstruction_start,digits=2)
-        @info "Runtime (seconds): conversion $conversion_time; recursion $recursion_time; reconstruction $reconstruction_time; total $(round(conversion_time+recursion_time+reconstruction_time,digits=2))"
-    
+        @info "Runtime (seconds): conversion $conversion_time; recursion $recursion_time; placement $placement_time; reconstruction $reconstruction_time; total $(round(conversion_time+recursion_time+placement_time+reconstruction_time,digits=2))"
         @info "\tDone!"
         flush(stdout)
     end

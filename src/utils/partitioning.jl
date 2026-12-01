@@ -9,7 +9,7 @@ module Partitioning
     using Distances
     using LinearAlgebra
 
-    using ..FileHandling: binary_path,cache_meta_path,rm_milk_files,count_rows,
+    using ..FileHandling: binary_path,group_meta_path,cache_meta_path,cache_binary_path,rm_milk_files,count_rows,
                           open_file_limit,read_binary_rows,open_milk_files,close_milk_files
 
     export partition_input_file,generalized_kmeans
@@ -298,7 +298,7 @@ module Partitioning
         inputs = open_milk_files(ids_path,"r";cache=cache_flag)
         partitioned_inputs = [open_milk_files(path,"w";cache=cache_flag) for path in partition_pathlist]
         threshold_inputs = [open_milk_files(path,"w";cache=cache_flag) for path in threshold_pathlist]
-        
+
         chunk_size = max(256,div(chunk_cutoff_bytes,4*m)) # one chunk per worker per batch
         batch_size = chunk_size*nworkers()
         pool = CachingPool(workers()) # sends the tree to each worker once
@@ -420,13 +420,25 @@ module Partitioning
     function partition_input_file(input_path,label,invariant_args)
         partition_dir = joinpath(invariant_args["output-dir"],"$(label).split")
         threshold_dir = joinpath(partition_dir,"threshold_sample")
+        floor_dir = joinpath(partition_dir,"threshold_partitions")
         mkpath(threshold_dir)
+        mkpath(floor_dir)
 
         rng = Xoshiro(invariant_args["seed"])
         partition_counter = Ref(0)
         partition_file!(partition_counter,input_path,partition_dir,label,invariant_args,rng;threshold_dir=threshold_dir)
         threshold_pathlist = sort(glob("*.ids",threshold_dir))
-        return partition_dir,threshold_pathlist
+
+        # progress floor: a random subset of the final partitions (hard links survive batching); the threshold is raised
+        # to the smallest closest pair among them, so at least one pair merges every iteration
+        partition_paths = sort(glob("*.ids",partition_dir))
+        for path in sample(rng,partition_paths,min(invariant_args["batch-size"],length(partition_paths));replace=false)
+            for file in (path,binary_path(path),group_meta_path(path),cache_meta_path(path),cache_binary_path(path))
+                isfile(file) && hardlink(file,joinpath(floor_dir,basename(file)))
+            end
+        end
+        floor_pathlist = sort(glob("*.ids",floor_dir))
+        return partition_dir,threshold_pathlist,floor_pathlist
     end
 
 end
