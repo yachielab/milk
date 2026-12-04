@@ -56,7 +56,7 @@ module CLI
             "--linkage"
                 arg_type = String
                 default = "ward"
-                help = "Grouping linkage. Permissible values: {'medoid','ward','average'}. 'ward' and 'average' (UPGMA) require '--metric euclidean', ignore '--cache-size', and merge on squared Euclidean cost; thresholds are reported as its square root."
+                help = "Grouping linkage. Permissible values: {'medoid','ward','average','nj'}. 'ward', 'average' (UPGMA) and 'nj' (sequential unweighted neighbor joining) require '--metric euclidean', ignore '--cache-size', and work on squared Euclidean distance; 'ward' and 'average' thresholds are reported as its square root, 'nj' thresholds are on the NJ criterion Q."
             "--size-weighted"
                 action = :store_true
                 help = "[medoid linkage only] Weight group distances by sqrt(2*n_i*n_j/(n_i+n_j)), the square root of Ward's size factor. Pair with '--cache-size' >= 24 for best results."
@@ -193,11 +193,11 @@ module CLI
                 error("Invalid '--stratification-parameters' specified ($(args["stratification-parameters"])).")
             end
         end
-        if !(args["linkage"] in ("medoid","ward","average"))
+        if !(args["linkage"] in ("medoid","ward","average","nj"))
             error("Invalid '--linkage' specified ($(args["linkage"])).")
         end
 
-        centroid_linkage = args["linkage"] == "ward" || args["linkage"] == "average"
+        centroid_linkage = args["linkage"] == "ward" || args["linkage"] == "average" || args["linkage"] == "nj"
         if centroid_linkage && args["metric"] != "euclidean"
             error("$(args["linkage"]) linkage requires '--metric euclidean' (got $(args["metric"])).")
         end

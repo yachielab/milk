@@ -50,7 +50,8 @@ module GroupAggregation
 
         representatives_path = joinpath(invariant_args["output-dir"],"$(label).representatives.ids")
         groups_path = joinpath(invariant_args["output-dir"],"$(label).groups.jsonl.gz")
-        if n_partitions > 1 && count_rows(concat_representatives_path) <= invariant_args["merge-threshold"]
+        # NJ joins only within partitions each iteration; the next iteration's joins handle cross-partition pairs
+        if n_partitions > 1 && invariant_args["linkage"] != "nj" && count_rows(concat_representatives_path) <= invariant_args["merge-threshold"]
             stratifying_aggregation(
                 representatives_path=representatives_path,
                 groups_path=groups_path,

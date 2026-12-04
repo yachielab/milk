@@ -1,11 +1,13 @@
 module PairwiseComparisons
 
     using StatsBase
+    using Statistics
     using Distances
     using Distributed
 
     using ..FileHandling: load_milk_binaries,load_milk_cache,cache_meta_path,load_group_spreads
-    using ..Linkage: compute_ward_cost_matrix,ward_percentile_threshold,compute_average_cost_matrix
+    using ..Linkage: compute_ward_cost_matrix,ward_percentile_threshold,compute_average_cost_matrix,
+                     compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold
 
     export map_distance_function,
            compute_pairwise_distance_matrix,
@@ -157,7 +159,7 @@ module PairwiseComparisons
         return C
     end
 
-    function determine_percentile_threshold_process(input_path,invariant_args)
+    function determine_percentile_threshold_process(input_path,invariant_args,global_sums)
         metric = invariant_args["metric"]
         p = invariant_args["percentile"]
         linkage = invariant_args["linkage"]
@@ -168,7 +170,7 @@ module PairwiseComparisons
             return nothing
         end
         distance_function = map_distance_function(metric)
-        centroid_linkage = linkage == "ward" || linkage == "average"
+        centroid_linkage = linkage == "ward" || linkage == "average" || linkage == "nj"
         if (!centroid_linkage && isfile(cache_meta_path(input_path)))
             cache_dict = load_milk_cache(input_path,data_dict,groupsize_dict)
         else
@@ -181,17 +183,23 @@ module PairwiseComparisons
         for (id,i) in index_map
             ids[i] = id
         end
-        if centroid_linkage
-            if linkage == "ward"
-                sizes = [groupsize_dict[id] for id in ids]
-                C = compute_ward_cost_matrix(D,sizes)
-            else
-                spread_dict = load_group_spreads(input_path)
-                spreads = [spread_dict[id] for id in ids]
-                C = compute_average_cost_matrix(D,spreads)
-            end
-
+        if linkage == "ward"
+            sizes = [groupsize_dict[id] for id in ids]
+            C = compute_ward_cost_matrix(D,sizes)
             threshold = ward_percentile_threshold(C,p)
+        elseif linkage == "average"
+            spread_dict = load_group_spreads(input_path)
+            spreads = [spread_dict[id] for id in ids]
+            C = compute_average_cost_matrix(D,spreads)
+            threshold = ward_percentile_threshold(C,p)
+        elseif linkage == "nj"
+            X = [Float64.(data_dict[id]) for id in ids]
+            spreads = [info_dict.spread[id] for id in ids]
+            heights = [info_dict.height[id] for id in ids]
+            r = global_sums["r"]
+            C = compute_nj_distance_matrix(D,spreads,heights)
+            R = compute_divergences(X,spreads,heights,r,Float64.(global_sums["centroid_sum"]),global_sums["sq_norm_sum"],global_sums["residual_spread_sum"])
+            threshold = nj_percentile_threshold(C,R,r,p)
         elseif medoid_weighted
             sizes = [groupsize_dict[id] for id in ids]
             C = size_weighted_distance_matrix(D,sizes)
@@ -201,16 +209,16 @@ module PairwiseComparisons
         return threshold
     end
 
-    function determine_percentile_threshold(pathlist,invariant_args)
+    function determine_percentile_threshold(pathlist,invariant_args;global_sums=nothing)
         """ distributed
         """
-        thresholds = pmap(path -> determine_percentile_threshold_process(path,invariant_args),pathlist)
+        thresholds = pmap(path -> determine_percentile_threshold_process(path,invariant_args,global_sums),pathlist)
         filtered_thresholds = filter(!isnothing,thresholds)
         if isempty(filtered_thresholds)
             error("Unable to compute threshold due to all partitions having too few objects.")
         end
         GC.gc() 
-        return minimum(filtered_thresholds)
+        return mean(filtered_thresholds)
     end
 
 end

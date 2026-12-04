@@ -29,6 +29,7 @@ module FileHandling
         jsonl_path,
         count_rows,
         load_group_spreads,
+        load_group_heights,
         mv_milk_files,
         open_file_limit,
         rm_milk_files,
@@ -57,11 +58,12 @@ module FileHandling
     end
 
     # .group.tsv: one row per object, in the order of the .ids file; tab-separated
-    #   id, size, spread, radius, stage, n_cached
+    #   id, size, spread, radius, stage, n_cached, height
     #   spread   mean squared distance of the leaves under the object to its centroid (NaN if not computed)
     #   radius   upper bound on the distance of the leaves under the object to its centroid (NaN if not computed)
     #   stage    stage at which the object was created (0 outside incremental runs)
     #   n_cached number of cached objects (0 without a cache)
+    #   height   mean branch length from the object down to its leaves (neighbor joining; 0 otherwise)
     function group_meta_path(ids_path)
         if !endswith(ids_path,".ids")
             error("Expected a .ids path: $(ids_path)")
@@ -132,7 +134,7 @@ module FileHandling
     end
 
     function write_group_results(;path,label,stage,n_cached,n_input_objects,n_groups,groups,direct_groupsize_dict,
-                                  total_groupsize_dict,distances_dict,specificity_dict,threshold,n_comparisons,cache_dict=nothing)
+                                  total_groupsize_dict,distances_dict,specificity_dict,threshold,n_comparisons,cache_dict=nothing,joins_dict=nothing)
 
         write_group_metadata(
             path=path,
@@ -161,6 +163,9 @@ module FileHandling
                     group_info["cache_ids"] = cache.cell_ids
                     group_info["cache_sizes"] = cache.subgroup_sizes
                     group_info["cache_radii"] = cache.subgroup_radii
+                end
+                if !isnothing(joins_dict)
+                    group_info["joins"] = joins_dict[representative_id] # (parent, child_a, child_b, branch_a, branch_b), in order
                 end
                 JSON.print(file,group_info)
                 println(file)
@@ -203,15 +208,17 @@ module FileHandling
             spread=Dict{String,Float64}(),
             radius=Dict{String,Float64}(),         
             stage=Dict{String,Int}(),
-            n_cached=Dict{String,Int}()
+            n_cached=Dict{String,Int}(),
+            height=Dict{String,Float64}()
         )
         for line in eachline(group_meta_path(ids_path))
-            id,size,spread,radius,stage,n_cached = split(line,'\t')
+            id,size,spread,radius,stage,n_cached,height = split(line,'\t')
             info_dict.size[id] = parse(Int,size)
             info_dict.spread[id] = parse(Float64,spread)
             info_dict.radius[id] = parse(Float64,radius)
             info_dict.stage[id] = parse(Int,stage)
             info_dict.n_cached[id] = parse(Int,n_cached)
+            info_dict.height[id] = parse(Float64,height)
         end
         return info_dict
     end
@@ -231,7 +238,7 @@ module FileHandling
     function load_milk_binaries(ids_path)
         """
         id => vector (Float32), and info_dict: every .group.tsv column as id => value
-        (info_dict.size, .spread, .radius, .stage, .n_cached; see group_meta_path for the columns)
+        (info_dict.size, .spread, .radius, .stage, .n_cached, .height; see group_meta_path for the columns)
         """
         data_dict = Dict{String,Vector{Float32}}()
         stream_binary_file(ids_path) do id,vec
@@ -260,8 +267,19 @@ module FileHandling
         return spread_dict
     end
 
+
+    function load_group_heights(ids_path)
+        """ group id => height (mean branch length from the group down to its leaves; 0 for a single cell) """
+        height_dict = Dict{String,Float64}()
+        for line in eachline(group_meta_path(ids_path))
+            fields = split(line,'\t')
+            height_dict[String(fields[1])] = parse(Float64,fields[7])
+        end
+        return height_dict
+    end
+
     function write_milk_binaries(data_dict,groupsize_dict,ids_path;
-                                 spread_dict=nothing,cache_dict=nothing)
+                                 spread_dict=nothing,height_dict=nothing,cache_dict=nothing)
         cache_flag = !isnothing(cache_dict)
         cache_meta_io = cache_flag ? open(cache_meta_path(ids_path),"w") : nothing
         cache_bin_io = cache_flag ? open(cache_binary_path(ids_path),"w") : nothing
@@ -269,19 +287,20 @@ module FileHandling
             open(binary_path(ids_path),"w") do binary_io
                 open(group_meta_path(ids_path),"w") do group_meta_io
                     for (id,vec) in data_dict
-                        spread = isnothing(spread_dict) ? NaN : spread_dict[id] # spreads are computed only by average linkage
+                        spread = isnothing(spread_dict) ? NaN : spread_dict[id] # spreads are computed by average linkage and neighbor joining
+                        height = isnothing(height_dict) ? 0.0 : height_dict[id] # heights are computed only by neighbor joining
                         println(id_io,id)
                         write(binary_io,vec)
                         if cache_flag
                             cache = cache_dict[id]
-                            fields = [id,groupsize_dict[id],spread,NaN,0,length(cache.cell_ids)] # id, size, spread, radius, stage, n_cached
+                            fields = [id,groupsize_dict[id],spread,NaN,0,length(cache.cell_ids),height] # id, size, spread, radius, stage, n_cached, height
                             println(group_meta_io,join(fields,"\t"))
                             for k in eachindex(cache.cell_ids)
                                 println(cache_meta_io,cache.cell_ids[k],'\t',cache.subgroup_sizes[k],'\t',cache.subgroup_radii[k])
                                 write(cache_bin_io,cache.vecs[k])
                             end
                         else
-                            fields = [id,groupsize_dict[id],spread,NaN,0,0] # id, size, spread, radius, stage, n_cached
+                            fields = [id,groupsize_dict[id],spread,NaN,0,0,height] # id, size, spread, radius, stage, n_cached, height
                             println(group_meta_io,join(fields,"\t"))
                         end
                     end
@@ -326,7 +345,7 @@ module FileHandling
         open(cache_meta_path(ids_path)) do cache_meta_io
             open(cache_binary_path(ids_path)) do cache_bin_io
                 for line in eachline(group_meta_path(ids_path))
-                    fields = split(line,'\t') # id, size, spread, radius, stage, n_cached
+                    fields = split(line,'\t') # id, size, spread, radius, stage, n_cached, height
                     id = fields[1]
                     n_cached = parse(Int,fields[6])
                     if isnothing(keep_ids) || String(id) in keep_ids
@@ -358,7 +377,7 @@ module FileHandling
                             end
                             println(id_io,entry[1])
                             write(binary_io,vec)
-                            fields = [entry[1],1,0.0,0.0,0,0] # id, size, spread, radius, stage, n_cached
+                            fields = [entry[1],1,0.0,0.0,0,0,0.0] # id, size, spread, radius, stage, n_cached, height
                             println(group_meta_io,join(fields,"\t"))
                         end
                     end
@@ -526,7 +545,7 @@ module FileHandling
         source = "$(filesize(csv_path)),$(mtime(csv_path))"
 
         if isfile(source_path) && read(source_path,String) == source && isfile(group_meta_path(ids_path)) &&
-           length(split(readline(group_meta_path(ids_path)),'\t')) == 6
+           length(split(readline(group_meta_path(ids_path)),'\t')) == 7
             @info "Using existing MILK binaries: $(ids_path)"
             return ids_path
         end
@@ -591,8 +610,8 @@ module FileHandling
 
             println(files.ids,id)
             write(files.bin,Float32.(centroid))
-            # id, size, spread, radius, stage, n_cached; existing nodes keep their stage
-            println(files.group,join([id,size,spread,radius,get(node_stage_dict,id,stage),0],'\t'))
+            # id, size, spread, radius, stage, n_cached, height; existing nodes keep their stage
+            println(files.group,join([id,size,spread,radius,get(node_stage_dict,id,stage),0,0.0],'\t'))
 
             total_size_dict[id] = size
             distances_dict[id] = Float32.(d)

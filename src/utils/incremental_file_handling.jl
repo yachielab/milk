@@ -26,7 +26,7 @@ module IncrementalFileHandling
             first_stage_ids_path = String(split(readline(stages_path),'\t')[2])
             n_columns = length(split(readline(group_meta_path(first_stage_ids_path)),'\t'))
         end
-        if isfile(source_path) && read(source_path,String) == source && n_columns == 6
+        if isfile(source_path) && read(source_path,String) == source && n_columns == 7
             @info "Using existing stage-stratified MILK binaries: $(stages_path)"
             return stages_path
         end
@@ -116,7 +116,7 @@ module IncrementalFileHandling
                 end
                 println(files[stage].ids,entry[1])
                 write(files[stage].bin,vec)
-                println(files[stage].group,join([entry[1],1,0.0,0.0,stage,0],"\t")) # id, size, spread, radius, stage, n_cached
+                println(files[stage].group,join([entry[1],1,0.0,0.0,stage,0,0.0],"\t")) # id, size, spread, radius, stage, n_cached, height
                 stage_counts[stage] += 1
             end
         end

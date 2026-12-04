@@ -64,12 +64,12 @@ module HPC
         return script_path
     end
 
-    function submit_stratification_batch_array_jobs(;batches,files,threshold,label,partition_dir,invariant_args)
+    function submit_stratification_batch_array_jobs(;batches,files,threshold,label,partition_dir,invariant_args,global_sums=nothing)
         n = length(files) # number of .flag files to wait for
         array_inputs_path = joinpath(partition_dir,"batch_dirlist.txt")
         write_values_as_txt(batches,array_inputs_path)
         parameters_path = joinpath(partition_dir,"stratification_parameters.json")
-        write_stratification_parameters(parameters_path,threshold,partition_dir,invariant_args)
+        write_stratification_parameters(parameters_path,threshold,partition_dir,invariant_args,global_sums)
         script_path = instantiate_array_job_script(
             label=label,
             n_batches=length(batches),
@@ -112,7 +112,7 @@ module HPC
     settings every array job needs for one iteration's group stratification, written once by the main
     process into the partition directory (instead of passing each one through the job script)
     =#
-    function write_stratification_parameters(parameters_path,threshold,output_dir,invariant_args)
+    function write_stratification_parameters(parameters_path,threshold,output_dir,invariant_args,global_sums)
         parameters = Dict(
             "threshold"     => threshold,
             "percentile"    => invariant_args["percentile"],
@@ -121,7 +121,8 @@ module HPC
             "cache-size"    => invariant_args["cache-size"],
             "size-weighted" => invariant_args["size-weighted"],
             "verbose"       => invariant_args["verbose"],
-            "output-dir"    => output_dir
+            "output-dir"    => output_dir,
+            "global_sums"   => global_sums
         )
         open(parameters_path,"w") do io
             JSON.print(io,parameters,4)

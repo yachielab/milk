@@ -7,11 +7,12 @@ module GroupStratification
     using ..FileHandling: load_milk_binaries,write_milk_binaries,
                           write_group_results,open_file_write,
                           metadata_path,binary_path,group_meta_path,
-                          GroupCache,cache_meta_path,cache_binary_path,count_rows,load_milk_cache,load_group_spreads
+                          GroupCache,cache_meta_path,cache_binary_path,count_rows,load_milk_cache,load_group_spreads,load_group_heights
     using ..PairwiseComparisons: map_distance_function,compute_pairwise_distance_matrix,compute_euclidean_distance,size_weighted_distance_matrix
     using ..HPC: submit_stratification_batch_array_jobs,read_stratification_parameters
     using ..Linkage: compute_ward_cost_matrix,ward_groups,ward_percentile_threshold,compute_average_cost_matrix,
-                     average_cost_update,threshold_bound_kmedoids
+                     average_cost_update,threshold_bound_kmedoids,
+                     compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold,nj_groups
 
     export stratification_process_direct_execution,
            stratification_process_distributed_execution,
@@ -20,16 +21,17 @@ module GroupStratification
            ward_stratification,
            medoid_stratification,
            average_stratification,
+           nj_stratification,
            update_cache
 
-    function partitioned_group_stratification(;batches,files,threshold,label,partition_dir,invariant_args)
+    function partitioned_group_stratification(;batches,files,threshold,label,partition_dir,invariant_args,global_sums=nothing)
         b = length(batches)
         p = invariant_args["percentile"]
         distance_function = map_distance_function(invariant_args["metric"])
         if (b == 1 || !invariant_args["hpc-mode"])
             pathlist = sort(files)
             start_time = time()
-            info_list = pmap(path -> stratification_process_distributed_execution(path,threshold,p,distance_function,invariant_args["linkage"],invariant_args["cache-size"],invariant_args["size-weighted"],partition_dir), pathlist)
+            info_list = pmap(path -> stratification_process_distributed_execution(path,threshold,p,distance_function,invariant_args["linkage"],invariant_args["cache-size"],invariant_args["size-weighted"],partition_dir,global_sums), pathlist)
             GC.gc()
             elapsed_time = round((time()-start_time)/60,digits=2)
             if invariant_args["verbose"]
@@ -43,7 +45,8 @@ module GroupStratification
                 threshold=threshold,
                 label=label,
                 partition_dir=partition_dir,
-                invariant_args=invariant_args
+                invariant_args=invariant_args,
+                global_sums=global_sums
             )
         end
         return
@@ -59,7 +62,8 @@ module GroupStratification
         size_weighted = parameters["size-weighted"]
         verbose = parameters["verbose"]
         output_dir = parameters["output-dir"]
-
+        global_sums = get(parameters,"global_sums",nothing)
+    
         @info "Starting distributed stratification process"
         @info "  $(nworkers()) workers"
         @info "  Input batch directory: $(input_dir)"
@@ -78,14 +82,16 @@ module GroupStratification
         @info "Initiating the pmap distributed call"
         flush(stdout)
         pathlist = sort(glob("*.ids",input_dir))
-        info_list = pmap(path -> stratification_process_distributed_execution(path,threshold,percentile,distance_function,linkage,cache_size,size_weighted,output_dir), pathlist)
+        info_list = pmap(path -> stratification_process_distributed_execution(path,threshold,percentile,distance_function,linkage,cache_size,size_weighted,output_dir,global_sums), pathlist)
         if verbose
             for info in info_list
                 @info info
             end
         end
     end
-    function stratification_process_direct_execution(;data_dict,groupsize_dict,spread_dict,perc,cache_dict,cache_size,size_weighted,distance_function,linkage,label,output_dir)
+
+    function stratification_process_direct_execution(;data_dict,groupsize_dict,spread_dict,height_dict,perc,cache_dict,cache_size,size_weighted,
+                                                      distance_function,linkage,label,output_dir)
         """
         This is only called when performing direct execution of recursive iterations.
         In such cases, there is only a single file to work with, so no need to distribute computing.
@@ -95,12 +101,17 @@ module GroupStratification
         n_comparisons = 0
         D,index_map,_,x = compute_pairwise_distance_matrix(data_dict,perc,distance_function,false;cache_dict=(cache_size >= 1 ? cache_dict : nothing))
         n_comparisons += x
+        optimized_height_dict = nothing
+        joins_dict = nothing
         if linkage == "ward"
             optimized_dict,optimized_groups,distances_dict,threshold = ward_stratification(data_dict,groupsize_dict,D,index_map,nothing,perc)
             specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
             optimized_spread_dict = nothing
         elseif linkage == "average"
             optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,threshold = average_stratification(data_dict,groupsize_dict,spread_dict,D,index_map,nothing,perc)
+            specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
+        elseif linkage == "nj"
+            optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,optimized_height_dict,joins_dict,threshold = nj_stratification(data_dict,groupsize_dict,spread_dict,height_dict,D,index_map,nothing,perc,nothing)
             specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
         else
             optimized_dict,optimized_groups,distances_dict,specificity_dict,threshold = medoid_stratification(data_dict,groupsize_dict,D,index_map,nothing,perc;size_weighted=size_weighted)
@@ -135,9 +146,10 @@ module GroupStratification
             specificity_dict=specificity_dict,
             threshold=threshold,
             n_comparisons=n_comparisons,
-            cache_dict=cache_dict
+            cache_dict=cache_dict,
+            joins_dict=joins_dict
         )
-        return optimized_dict,total_groupsize_dict,cache_dict,optimized_spread_dict
+        return optimized_dict,total_groupsize_dict,cache_dict,optimized_spread_dict,optimized_height_dict
     end
 
     """
@@ -198,7 +210,7 @@ module GroupStratification
         return updated_cache_dict
     end
 
-    function stratification_process_distributed_execution(path,threshold,perc,distance_function,linkage,cache_size,size_weighted,output_dir)
+    function stratification_process_distributed_execution(path,threshold,perc,distance_function,linkage,cache_size,size_weighted,output_dir,global_sums)
 
         label = replace(basename(path),r"\.ids$" => "")
 
@@ -208,6 +220,7 @@ module GroupStratification
 	    data_dict,info_dict = load_milk_binaries(path)
         groupsize_dict = info_dict.size
         spread_dict = load_group_spreads(path)
+        height_dict = load_group_heights(path)
         cache_dict = cache_size >= 1 ? load_milk_cache(path,data_dict,groupsize_dict) : nothing
         if length(data_dict) < 2
             representatives_path = joinpath(output_dir,"$(label).representatives.ids")
@@ -218,7 +231,7 @@ module GroupStratification
                 touch(metadata_path(groups_path))
             else
                 representative_id = collect(keys(data_dict))[1]
-                write_milk_binaries(data_dict,groupsize_dict,representatives_path;spread_dict=spread_dict,cache_dict=cache_dict)
+                write_milk_binaries(data_dict,groupsize_dict,representatives_path;spread_dict=spread_dict,height_dict=height_dict,cache_dict=cache_dict)
                 write_group_results(
                     path=groups_path,
                     label=label,
@@ -247,12 +260,17 @@ module GroupStratification
         else
             D,index_map,_,x = compute_pairwise_distance_matrix(data_dict,perc,distance_function,false;cache_dict=cache_dict)
             n_comparisons += x
+            optimized_height_dict = nothing
+            joins_dict = nothing
             if linkage == "ward"
                 optimized_dict,optimized_groups,distances_dict,threshold = ward_stratification(data_dict,groupsize_dict,D,index_map,threshold,perc)
                 specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
                 optimized_spread_dict = nothing
             elseif linkage == "average"
                 optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,threshold = average_stratification(data_dict,groupsize_dict,spread_dict,D,index_map,threshold,perc)
+                specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
+            elseif linkage == "nj"
+                optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,optimized_height_dict,joins_dict,threshold = nj_stratification(data_dict,groupsize_dict,spread_dict,height_dict,D,index_map,threshold,perc,global_sums)
                 specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
             else
                 optimized_dict,optimized_groups,distances_dict,specificity_dict,threshold = medoid_stratification(data_dict,groupsize_dict,D,index_map,threshold,perc;size_weighted=size_weighted)
@@ -273,7 +291,7 @@ module GroupStratification
             representatives_path = joinpath(output_dir,"$(label).representatives.ids")
             groups_path = joinpath(output_dir,"$(label).groups.jsonl.gz")
             cache_dict = cache_size >= 1 ? update_cache(optimized_dict,optimized_groups,cache_dict,cache_size,distance_function) : nothing
-            write_milk_binaries(optimized_dict,total_groupsize_dict,representatives_path;spread_dict=optimized_spread_dict,cache_dict=cache_dict)
+            write_milk_binaries(optimized_dict,total_groupsize_dict,representatives_path;spread_dict=optimized_spread_dict,height_dict=optimized_height_dict,cache_dict=cache_dict)
             write_group_results(
                 path=groups_path,
                 label=label,
@@ -288,7 +306,8 @@ module GroupStratification
                 specificity_dict=specificity_dict,
                 threshold=threshold,
                 n_comparisons=n_comparisons,
-                cache_dict=cache_dict
+                cache_dict=cache_dict,
+                joins_dict=joins_dict
             )
             rm(path)
             rm(binary_path(path))
@@ -368,6 +387,84 @@ module GroupStratification
             representative_spread_dict[representative_id] = spread
         end
         return representative_dict,groups_dict,distances_dict,representative_spread_dict,threshold
+    end
+
+    """
+    Neighbor joining (sequential UNJ on squared Euclidean distance). Each object carries its centroid, size,
+    spread and height (mean branch length from the object down to its cells), which makes the NJ distance
+    between any two objects exact (see compute_nj_distance_matrix).
+    Q uses the row sums of the whole iteration, from global_sums (r, centroid_sum, sq_norm_sum, residual_spread_sum).
+    global_sums = nothing: this file holds every object of the iteration (direct execution), so they are computed here.
+    Also returns each new group's spread, height and joins in order (parent, child_a, child_b, branch_a, branch_b):
+        children are input objects (their ids) or earlier joins of the group (representative_id.1, .2, ...);
+        the group's last join is the group itself (representative_id)
+    """
+    function nj_stratification(data_dict,groupsize_dict,spread_dict,height_dict,D,index_map,threshold,p,global_sums)
+        ids = Vector{String}(undef,length(index_map))
+        for (id,i) in index_map
+            ids[i] = id
+        end
+
+        X = [Float64.(data_dict[id]) for id in ids]
+        sizes = [groupsize_dict[id] for id in ids]
+        spreads = [spread_dict[id] for id in ids]
+        heights = [height_dict[id] for id in ids]
+
+        if isnothing(global_sums)
+            r = length(ids)
+            centroid_sum = sum(X)
+            sq_norm_sum = sum(sum(abs2,x) for x in X)
+            residual_spread_sum = sum(spreads) - sum(heights)
+        else
+            r = global_sums["r"]
+            centroid_sum = Float64.(global_sums["centroid_sum"])
+            sq_norm_sum = global_sums["sq_norm_sum"]
+            residual_spread_sum = global_sums["residual_spread_sum"]
+        end
+
+        C = compute_nj_distance_matrix(D,spreads,heights)
+        R = compute_divergences(X,spreads,heights,r,centroid_sum,sq_norm_sum,residual_spread_sum)
+        if isnothing(threshold)
+            threshold = nj_percentile_threshold(C,R,r,p)
+        end
+        groups,joins,group_heights = nj_groups(C,R,r,threshold,sizes,heights)
+
+        representative_dict = Dict{String,Vector{Float32}}()
+        groups_dict = Dict{String,Vector{String}}()
+        distances_dict = Dict{String,Vector{Float32}}()
+        representative_spread_dict = Dict{String,Float64}()
+        representative_height_dict = Dict{String,Float64}()
+        joins_dict = Dict{String,Vector{Tuple{String,String,String,Float64,Float64}}}()
+        for (g,group) in enumerate(groups)
+            weights = sizes[group]
+            centroid = sum(weights[x]*data_dict[ids[m]] for (x,m) in enumerate(group)) / sum(weights)
+            dists = [compute_euclidean_distance(data_dict[ids[m]],centroid) for m in group]
+            representative_id = ids[group[argmin(dists)]] # named after the member closest to the centroid
+            spread = sum(weights[x]*(spreads[m]+dists[x]^2) for (x,m) in enumerate(group)) / sum(weights)
+
+            # node ids from nj_groups -> names
+            node_names = Dict(m => ids[m] for m in group)
+            for (k,join) in enumerate(joins[g])
+                parent = join[1]
+                if k == length(joins[g])
+                    node_names[parent] = representative_id
+                else
+                    node_names[parent] = "$(representative_id).$(k)"
+                end
+            end
+            named_joins = Tuple{String,String,String,Float64,Float64}[]
+            for (parent,child_a,child_b,branch_a,branch_b) in joins[g]
+                push!(named_joins,(node_names[parent],node_names[child_a],node_names[child_b],branch_a,branch_b))
+            end
+
+            representative_dict[representative_id] = centroid
+            groups_dict[representative_id] = ids[group]
+            distances_dict[representative_id] = dists
+            representative_spread_dict[representative_id] = spread
+            representative_height_dict[representative_id] = group_heights[g]
+            joins_dict[representative_id] = named_joins
+        end
+        return representative_dict,groups_dict,distances_dict,representative_spread_dict,representative_height_dict,joins_dict,threshold
     end
 
     function medoid_stratification(data_dict,groupsize_dict,D,index_map,threshold,p;radius_dict=nothing,size_weighted=false)
