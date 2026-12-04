@@ -7,18 +7,14 @@ module GroupStratification
                           rm_milk_files,GroupCache,count_rows,load_milk_cache
     using ..PairwiseComparisons: map_distance_function,compute_pairwise_distance_matrix,compute_euclidean_distance,size_weighted_distance_matrix
     using ..HPC: submit_stratification_batch_array_jobs,read_stratification_parameters
-    using ..Linkage: compute_ward_cost_matrix,greedy_merge_groups,ward_percentile_threshold,upper_triangle_percentile,
-                     compute_average_cost_matrix,average_cost_update,threshold_bound_kmedoids,
-                     compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold,nj_groups
+    using ..Linkage: upper_triangle_percentile,threshold_bound_kmedoids,centroid_linkage_costs,centroid_linkage_groups
 
     export stratification_process_direct_execution,
            stratification_process_distributed_execution,
            partitioned_group_stratification,
            batch_group_stratification_hpc_mode,
-           ward_stratification,
+           centroid_stratification,
            medoid_stratification,
-           average_stratification,
-           nj_stratification,
            update_cache
 
     function partitioned_group_stratification(;batches,files,label,partition_dir,invariant_args,iteration_args)
@@ -90,25 +86,9 @@ module GroupStratification
 
         start_time = time()
 
-        n_comparisons = 0
-        D,index_map,_,x = compute_pairwise_distance_matrix(data_dict,perc,distance_function,false;cache_dict=(cache_size >= 1 ? cache_dict : nothing))
-        n_comparisons += x
-        optimized_height_dict = nothing
-        merges_dict = nothing
-        if linkage == "ward"
-            optimized_dict,optimized_groups,distances_dict,merges_dict,threshold = ward_stratification(data_dict,groupsize_dict,D,index_map,nothing,perc)
-            specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
-            optimized_spread_dict = nothing
-        elseif linkage == "average"
-            optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,merges_dict,threshold = average_stratification(data_dict,groupsize_dict,spread_dict,D,index_map,nothing,perc)
-            specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
-        elseif linkage == "nj"
-            optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,optimized_height_dict,merges_dict,threshold = nj_stratification(data_dict,groupsize_dict,spread_dict,height_dict,D,index_map,nothing,perc,nothing)
-            specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
-        else
-            optimized_dict,optimized_groups,distances_dict,specificity_dict,threshold = medoid_stratification(data_dict,groupsize_dict,D,index_map,nothing,perc;size_weighted=size_weighted)
-            optimized_spread_dict = nothing
-        end
+        D,ids,n_comparisons = compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=(cache_size >= 1 ? cache_dict : nothing))
+        optimized_dict,optimized_groups,distances_dict,specificity_dict,optimized_spread_dict,optimized_height_dict,merges_dict,threshold = group_objects(
+            linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,nothing,perc,nothing,size_weighted)
         direct_groupsize_dict = Dict( id => length(group) for (id,group) in optimized_groups )
         total_groupsize_dict = Dict(id => sum(groupsize_dict[m] for m in group) for (id,group) in optimized_groups)
 
@@ -253,24 +233,10 @@ module GroupStratification
             touch(joinpath(output_dir,"$(label).flag"))
             return info
         else
-            D,index_map,_,x = compute_pairwise_distance_matrix(data_dict,perc,distance_function,false;cache_dict=cache_dict)
+            D,ids,x = compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict)
             n_comparisons += x
-            optimized_height_dict = nothing
-            merges_dict = nothing
-            if linkage == "ward"
-                optimized_dict,optimized_groups,distances_dict,merges_dict,threshold = ward_stratification(data_dict,groupsize_dict,D,index_map,threshold,perc)
-                specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
-                optimized_spread_dict = nothing
-            elseif linkage == "average"
-                optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,merges_dict,threshold = average_stratification(data_dict,groupsize_dict,spread_dict,D,index_map,threshold,perc)
-                specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
-            elseif linkage == "nj"
-                optimized_dict,optimized_groups,distances_dict,optimized_spread_dict,optimized_height_dict,merges_dict,threshold = nj_stratification(data_dict,groupsize_dict,spread_dict,height_dict,D,index_map,threshold,perc,global_sums)
-                specificity_dict = Dict(id => Int32[] for id in keys(optimized_groups))
-            else
-                optimized_dict,optimized_groups,distances_dict,specificity_dict,threshold = medoid_stratification(data_dict,groupsize_dict,D,index_map,threshold,perc;size_weighted=size_weighted)
-                optimized_spread_dict = nothing
-            end
+            optimized_dict,optimized_groups,distances_dict,specificity_dict,optimized_spread_dict,optimized_height_dict,merges_dict,threshold = group_objects(
+                linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,threshold,perc,global_sums,size_weighted)
             direct_groupsize_dict = Dict( id => length(group) for (id,group) in optimized_groups )
             total_groupsize_dict = Dict( id => sum(groupsize_dict[m] for m in group) for (id,group) in optimized_groups )
             end_time = time()
@@ -310,62 +276,40 @@ module GroupStratification
         end
     end
 
-    function ward_stratification(data_dict,groupsize_dict,D,index_map,threshold,p)
-        ids = Vector{String}(undef,length(index_map))
-        for (id,i) in index_map
-            ids[i] = id
+    """
+    Groups one set of objects with the run's linkage (threshold = nothing: percentile p of this set)
+    returns representatives (centroid or medoid vectors), groups (member ids), member distances to the representative,
+    specificity (medoid; empty otherwise), spread, height and merges (centroid linkages; nothing for medoid), threshold
+    """
+    function group_objects(linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,threshold,p,global_sums,size_weighted)
+        if linkage == "medoid"
+            representative_dict,groups_dict,distances_dict,specificity_dict,threshold = medoid_stratification(data_dict,groupsize_dict,D,ids,threshold,p;size_weighted=size_weighted)
+            return representative_dict,groups_dict,distances_dict,specificity_dict,nothing,nothing,nothing,threshold
         end
-
-        sizes = [groupsize_dict[id] for id in ids]
-        C = compute_ward_cost_matrix(D,sizes)
-        if isnothing(threshold)
-            threshold = ward_percentile_threshold(C,p)
-        end
-        groups,merges = greedy_merge_groups(C,threshold,sizes)
-
-        representative_dict = Dict{String,Vector{Float32}}()
-        groups_dict = Dict{String,Vector{String}}()
-        distances_dict = Dict{String,Vector{Float32}}()
-        merges_dict = Dict{String,Vector}()
-        for (g,group) in enumerate(groups)
-            weights = sizes[group]
-            centroid = sum(weights[x]*data_dict[ids[m]] for (x,m) in enumerate(group)) / sum(weights)
-            dists = [compute_euclidean_distance(data_dict[ids[m]],centroid) for m in group]
-            representative_id = ids[group[argmin(dists)]] # named after the member closest to the centroid
-
-            representative_dict[representative_id] = centroid
-            groups_dict[representative_id] = ids[group]
-            distances_dict[representative_id] = dists
-            merges_dict[representative_id] = merges[g]
-        end
-        
-        return representative_dict,groups_dict,distances_dict,merges_dict,threshold
+        representative_dict,groups_dict,distances_dict,representative_spread_dict,representative_height_dict,merges_dict,threshold = centroid_stratification(linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,threshold,p,global_sums)
+        specificity_dict = Dict(id => Int32[] for id in keys(groups_dict))
+        return representative_dict,groups_dict,distances_dict,specificity_dict,representative_spread_dict,representative_height_dict,merges_dict,threshold
     end
 
-
     """
-    Average linkage (UPGMA on squared Euclidean distance). Each group carries its centroid, size and spread
-    (mean squared distance of its cells to the centroid), which makes the average squared distance between
-    any two groups exact (see compute_average_cost_matrix). Also returns each new group's spread and merges (see local_merges in linkage.jl).
+    Centroid linkages (ward, average, nj; see centroid_linkage_costs in linkage.jl). Each object carries its centroid, size,
+    spread (mean squared distance of its cells to the centroid) and height (nj: mean branch length down to its cells; 0 otherwise).
+    Each new group gets the size-weighted centroid of its members, is named after the member closest to it, and carries its
+    spread, height and merges (see local_merges in linkage.jl)
     """
-    function average_stratification(data_dict,groupsize_dict,spread_dict,D,index_map,threshold,p)
-        ids = Vector{String}(undef,length(index_map))
-        for (id,i) in index_map
-            ids[i] = id
-        end
-
+    function centroid_stratification(linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,threshold,p,global_sums)
+        X = [Float64.(data_dict[id]) for id in ids]
         sizes = [groupsize_dict[id] for id in ids]
         spreads = [spread_dict[id] for id in ids]
-        C = compute_average_cost_matrix(D,spreads)
-        if isnothing(threshold)
-            threshold = ward_percentile_threshold(C,p)
-        end
-        groups,merges = greedy_merge_groups(C,threshold,sizes;update=average_cost_update)
+        heights = [height_dict[id] for id in ids]
+        C,R,r,threshold = centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,threshold,p,global_sums)
+        groups,merges,group_heights = centroid_linkage_groups(linkage,C,R,r,threshold,sizes,heights)
 
         representative_dict = Dict{String,Vector{Float32}}()
         groups_dict = Dict{String,Vector{String}}()
         distances_dict = Dict{String,Vector{Float32}}()
         representative_spread_dict = Dict{String,Float64}()
+        representative_height_dict = Dict{String,Float64}()
         merges_dict = Dict{String,Vector}()
         for (g,group) in enumerate(groups)
             weights = sizes[group]
@@ -379,85 +323,19 @@ module GroupStratification
             groups_dict[representative_id] = ids[group]
             distances_dict[representative_id] = dists
             representative_spread_dict[representative_id] = spread
-            merges_dict[representative_id] = merges[g]
-        end
-        return representative_dict,groups_dict,distances_dict,representative_spread_dict,merges_dict,threshold
-    end
-
-    """
-    Neighbor joining (sequential UNJ on squared Euclidean distance). Each object carries its centroid, size,
-    spread and height (mean branch length from the object down to its cells), which makes the NJ distance
-    between any two objects exact (see compute_nj_distance_matrix).
-    Q uses the row sums of the whole iteration, from global_sums (r, centroid_sum, sq_norm_sum, residual_spread_sum).
-    global_sums = nothing: this file holds every object of the iteration (direct execution), so they are computed here.
-    Also returns each new group's spread, height and merges (child_a, child_b, cost = Q, branch_a, branch_b; see local_merges in linkage.jl)
-    """
-    function nj_stratification(data_dict,groupsize_dict,spread_dict,height_dict,D,index_map,threshold,p,global_sums)
-        ids = Vector{String}(undef,length(index_map))
-        for (id,i) in index_map
-            ids[i] = id
-        end
-
-        X = [Float64.(data_dict[id]) for id in ids]
-        sizes = [groupsize_dict[id] for id in ids]
-        spreads = [spread_dict[id] for id in ids]
-        heights = [height_dict[id] for id in ids]
-
-        if isnothing(global_sums)
-            r = length(ids)
-            centroid_sum = sum(X)
-            sq_norm_sum = sum(sum(abs2,x) for x in X)
-            residual_spread_sum = sum(spreads) - sum(heights)
-        else
-            r = global_sums["r"]
-            centroid_sum = Float64.(global_sums["centroid_sum"])
-            sq_norm_sum = global_sums["sq_norm_sum"]
-            residual_spread_sum = global_sums["residual_spread_sum"]
-        end
-
-        C = compute_nj_distance_matrix(D,spreads,heights)
-        R = compute_divergences(X,spreads,heights,r,centroid_sum,sq_norm_sum,residual_spread_sum)
-        if isnothing(threshold)
-            threshold = nj_percentile_threshold(C,R,r,p)
-        end
-        groups,merges,group_heights = nj_groups(C,R,r,threshold,sizes,heights)
-
-        representative_dict = Dict{String,Vector{Float32}}()
-        groups_dict = Dict{String,Vector{String}}()
-        distances_dict = Dict{String,Vector{Float32}}()
-        representative_spread_dict = Dict{String,Float64}()
-        representative_height_dict = Dict{String,Float64}()
-        merges_dict = Dict{String,Vector}()
-        for (g,group) in enumerate(groups)
-            weights = sizes[group]
-            centroid = sum(weights[x]*data_dict[ids[m]] for (x,m) in enumerate(group)) / sum(weights)
-            dists = [compute_euclidean_distance(data_dict[ids[m]],centroid) for m in group]
-            representative_id = ids[group[argmin(dists)]] # named after the member closest to the centroid
-            spread = sum(weights[x]*(spreads[m]+dists[x]^2) for (x,m) in enumerate(group)) / sum(weights)
-
-            representative_dict[representative_id] = centroid
-            groups_dict[representative_id] = ids[group]
-            distances_dict[representative_id] = dists
-            representative_spread_dict[representative_id] = spread
             representative_height_dict[representative_id] = group_heights[g]
             merges_dict[representative_id] = merges[g]
         end
         return representative_dict,groups_dict,distances_dict,representative_spread_dict,representative_height_dict,merges_dict,threshold
     end
 
-    function medoid_stratification(data_dict,groupsize_dict,D,index_map,threshold,p;radius_dict=nothing,size_weighted=false)
-        ids = Vector{String}(undef,length(index_map))
-        for (id,i) in index_map
-            ids[i] = id
-        end
-
+    function medoid_stratification(data_dict,groupsize_dict,D,ids,threshold,p;size_weighted=false)
         sizes = Float64[groupsize_dict[id] for id in ids]
-        radii = (isnothing(radius_dict) || size_weighted) ? zeros(length(ids)) : Float64[radius_dict[id] for id in ids]
-        C     = size_weighted ? size_weighted_distance_matrix(D,sizes) : D
+        C = size_weighted ? size_weighted_distance_matrix(D,sizes) : D
         if isnothing(threshold)
             threshold = upper_triangle_percentile(C,p)
         end
-        medoid_dict = threshold_bound_kmedoids(C,sizes,threshold,radii=radii)
+        medoid_dict = threshold_bound_kmedoids(C,sizes,threshold)
         medoids = collect(keys(medoid_dict))
 
         representative_dict = Dict{String,Vector{Float32}}()
@@ -469,7 +347,7 @@ module GroupStratification
             representative_dict[medoid_id] = data_dict[medoid_id]
             groups_dict[medoid_id] = ids[members]
             distances_dict[medoid_id] = Float32[D[i,medoid] for i in members if i != medoid] # unweighted: real distances
-            specificity_dict[medoid_id] = Int32[count(C[i,m]+radii[i] <= threshold for m in medoids) for i in members if i != medoid]
+            specificity_dict[medoid_id] = Int32[count(C[i,m] <= threshold for m in medoids) for i in members if i != medoid]
         end
         return representative_dict,groups_dict,distances_dict,specificity_dict,threshold
     end

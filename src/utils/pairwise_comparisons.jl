@@ -5,8 +5,7 @@ module PairwiseComparisons
     using Distributed
 
     using ..FileHandling: load_milk_binaries,load_milk_cache,cache_meta_path
-    using ..Linkage: compute_ward_cost_matrix,ward_percentile_threshold,upper_triangle_percentile,compute_average_cost_matrix,
-                     compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold
+    using ..Linkage: upper_triangle_percentile,centroid_linkage_costs
 
     export map_distance_function,
            compute_pairwise_distance_matrix,
@@ -124,13 +123,12 @@ module PairwiseComparisons
         return Float32.(group_dist),n_cells
     end
 
-    function compute_pairwise_distance_matrix(data_dict,p,distance_function,compute_threshold=true;cache_dict=nothing)
+    function compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=nothing)
         """
-        'p' denotes percentile. With cache_dict, distances are averaged over each group's cached cells;
-        without it, distances are between representatives.
+        Distance matrix over data_dict's objects in sorted id order (ids returned with it). With cache_dict, distances are
+        averaged over each group's cached cells; without it, distances are between representatives.
         """
         ids = sort!(collect(keys(data_dict)))
-        index_map = Dict( ids[i] => i for i in eachindex(ids) )
         n = length(ids)
         if isnothing(cache_dict)
             D = _distance_matrix(stack(data_dict[id] for id in ids),distance_function)
@@ -141,9 +139,8 @@ module PairwiseComparisons
         for i in 1:n
             D[i,i] = 0
         end
-        threshold = compute_threshold ? upper_triangle_percentile(D,p) : nothing
         n_comparisons = div(n_rows*(n_rows-1),2)
-        return D,index_map,threshold,n_comparisons
+        return D,ids,n_comparisons
     end
 
     function size_weighted_distance_matrix(D,sizes)
@@ -159,48 +156,29 @@ module PairwiseComparisons
     end
 
     function determine_percentile_threshold_process(input_path,invariant_args,p,global_sums)
-        metric = invariant_args["metric"]
         linkage = invariant_args["linkage"]
-        size_weighted = invariant_args["size-weighted"]
         data_dict,info_dict = load_milk_binaries(input_path)
-        groupsize_dict = info_dict.size
         if length(data_dict) < 2
             return nothing
         end
-        distance_function = map_distance_function(metric)
+        distance_function = map_distance_function(invariant_args["metric"])
         centroid_linkage = linkage == "ward" || linkage == "average" || linkage == "nj"
         if (!centroid_linkage && isfile(cache_meta_path(input_path)))
-            cache_dict = load_milk_cache(input_path,data_dict,groupsize_dict)
+            cache_dict = load_milk_cache(input_path,data_dict,info_dict.size)
         else
             cache_dict = nothing
         end
-        medoid_weighted = !centroid_linkage && size_weighted
-        threshold_flag = !(centroid_linkage || medoid_weighted)
-        D,index_map,threshold,_ = compute_pairwise_distance_matrix(data_dict,p,distance_function,threshold_flag;cache_dict=cache_dict)
-        ids = Vector{String}(undef,length(index_map))
-        for (id,i) in index_map
-            ids[i] = id
-        end
-        if linkage == "ward"
-            sizes = [groupsize_dict[id] for id in ids]
-            C = compute_ward_cost_matrix(D,sizes)
-            threshold = ward_percentile_threshold(C,p)
-        elseif linkage == "average"
-            spreads = [info_dict.spread[id] for id in ids]
-            C = compute_average_cost_matrix(D,spreads)
-            threshold = ward_percentile_threshold(C,p)
-        elseif linkage == "nj"
+        D,ids,_ = compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict)
+        sizes = [info_dict.size[id] for id in ids]
+        if centroid_linkage
             X = [Float64.(data_dict[id]) for id in ids]
             spreads = [info_dict.spread[id] for id in ids]
             heights = [info_dict.height[id] for id in ids]
-            r = global_sums["r"]
-            C = compute_nj_distance_matrix(D,spreads,heights)
-            R = compute_divergences(X,spreads,heights,r,Float64.(global_sums["centroid_sum"]),global_sums["sq_norm_sum"],global_sums["residual_spread_sum"])
-            threshold = nj_percentile_threshold(C,R,r,p)
-        elseif medoid_weighted
-            sizes = [groupsize_dict[id] for id in ids]
-            C = size_weighted_distance_matrix(D,sizes)
-            threshold = upper_triangle_percentile(C,p)
+            _,_,_,threshold = centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,nothing,p,global_sums)
+        elseif invariant_args["size-weighted"]
+            threshold = upper_triangle_percentile(size_weighted_distance_matrix(D,sizes),p)
+        else
+            threshold = upper_triangle_percentile(D,p)
         end
         return threshold
     end

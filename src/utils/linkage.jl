@@ -3,38 +3,27 @@ module Linkage
     using StatsBase
     using LinearAlgebra
 
-    export greedy_merge_groups,
-           ward_percentile_threshold,
-           upper_triangle_percentile,
-           compute_ward_cost_matrix,
-           compute_average_cost_matrix,
-           average_cost_update,
-           identify_connected_objects,
+    export upper_triangle_percentile,
            threshold_bound_kmedoids,
-           compute_nj_distance_matrix,
-           compute_divergences,
-           nj_percentile_threshold,
-           nj_groups
+           centroid_linkage_costs,
+           centroid_linkage_groups
 
     """
-    Objects that can group with at least one other: some j with C[i,j] + radii[i] <= threshold (i could join j),
-    checked in both directions. Every other object can only ever be a singleton, so each linkage skips them:
+    Objects that can group with at least one other: some j with C[i,j] <= threshold.
+    Every other object can only ever be a singleton, so each linkage skips them:
         medoid: nothing is within its reach and it is within nobody's reach
         ward/average: reducible linkages, so merging other groups never lowers its costs
     With a low threshold this removes most objects of a partition.
     """
-    function identify_connected_objects(C,threshold;radii=nothing)
+    function identify_connected_objects(C,threshold)
         n = size(C,1)
-        if isnothing(radii)
-            radii = zeros(n)
-        end
         connected_list = falses(n)
         @inbounds for j in 1:n
             for i in 1:n
                 if isnan(C[i,j])
                     error("NaN distance between objects $(i) and $(j)")
                 end
-                if (i != j) && (C[i,j]+radii[i] <= threshold)
+                if (i != j) && (C[i,j] <= threshold)
                     connected_list[i] = true
                     connected_list[j] = true
                 end
@@ -161,6 +150,42 @@ module Linkage
         return (n_i*c_ik + n_j*c_jk)/(n_i+n_j)
     end
 
+    """
+    Costs of one set of objects for a centroid linkage, and the threshold if none is given (threshold = nothing)
+        ward:    C = squared Ward merge cost; threshold = sqrt of percentile p of C
+        average: C = mean squared distance between the cells of two objects (UPGMA); threshold = sqrt of percentile p of C
+        nj:      C = NJ distance; R = row sums over the whole iteration, r = its object count, from global_sums
+                 (global_sums = nothing: this set is the whole iteration, so they are computed here); threshold = percentile p of Q
+    D: Euclidean centroid distances; X: centroids (Float64); sizes, spreads, heights: per object
+    returns C, R, r, threshold (R and r are nothing except for nj)
+    """
+    function centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,threshold,p,global_sums)
+        R = nothing
+        r = nothing
+        if linkage == "ward"
+            C = compute_ward_cost_matrix(D,sizes)
+        elseif linkage == "average"
+            C = compute_average_cost_matrix(D,spreads)
+        else
+            if isnothing(global_sums)
+                r = length(X)
+                centroid_sum = sum(X)
+                sq_norm_sum = sum(sum(abs2,x) for x in X)
+                residual_spread_sum = sum(spreads) - sum(heights)
+            else
+                r = global_sums["r"]
+                centroid_sum = Float64.(global_sums["centroid_sum"])
+                sq_norm_sum = global_sums["sq_norm_sum"]
+                residual_spread_sum = global_sums["residual_spread_sum"]
+            end
+            C = compute_nj_distance_matrix(D,spreads,heights)
+            R = compute_divergences(X,spreads,heights,r,centroid_sum,sq_norm_sum,residual_spread_sum)
+        end
+        if isnothing(threshold)
+            threshold = linkage == "nj" ? nj_percentile_threshold(C,R,r,p) : ward_percentile_threshold(C,p)
+        end
+        return C,R,r,threshold
+    end
 
     """
     One group's merges, numbered locally (as in a scipy linkage matrix):
@@ -300,12 +325,8 @@ function _soft_kernel_density(D,sizes,threshold)
         return tied_candidates[argmax(density_vec[tied_candidates])]
     end
 
-    function threshold_bound_kmedoids(D,sizes,threshold;max_iter=10,radii=nothing)
+    function threshold_bound_kmedoids(D,sizes,threshold;max_iter=10)
         n = size(D,1)
-
-        if isnothing(radii)
-            radii = zeros(n)
-        end
 
         start_time = time()
 
@@ -313,7 +334,7 @@ function _soft_kernel_density(D,sizes,threshold)
         density_vec = _soft_kernel_density(D,sizes,threshold)
         ordered_indices = sortperm(density_vec,rev=true,alg=MergeSort)
 
-        connected_list = identify_connected_objects(D,threshold;radii=radii)
+        connected_list = identify_connected_objects(D,threshold)
         connected_indices = findall(connected_list)
         ordered_indices = [i for i in ordered_indices if connected_list[i]] # same density order
     
@@ -327,7 +348,7 @@ function _soft_kernel_density(D,sizes,threshold)
             updated_medoid_dict = Dict{Int,Vector{Int}}(medoid => Int[] for medoid in keys(medoid_dict))
             update_flag = false
             for i in ordered_indices
-                if all(D[i,medoid] + radii[i] > threshold for medoid in keys(updated_medoid_dict))
+                if all(D[i,medoid] > threshold for medoid in keys(updated_medoid_dict))
                     updated_medoid_dict[i] = Int[]
                     update_flag = true
                 end
@@ -341,7 +362,7 @@ function _soft_kernel_density(D,sizes,threshold)
                 nearest_medoid = 0 # invalid index
                 nearest_dist = Inf32
                 for medoid in keys(updated_medoid_dict)
-                    if D[i,medoid] + radii[i] <= threshold && D[i,medoid] < nearest_dist
+                    if D[i,medoid] <= threshold && D[i,medoid] < nearest_dist
                         nearest_medoid = medoid
                         nearest_dist = D[i,medoid]
                     end
@@ -478,6 +499,19 @@ function _soft_kernel_density(D,sizes,threshold)
             push!(group_heights,heights[slot])
         end
         return groups,merges,group_heights
+    end
+
+    """
+    Groups of one set of objects for a centroid linkage, from centroid_linkage_costs
+    returns per group: member indices, merges (see local_merges), height (nj; 0 otherwise)
+    """
+    function centroid_linkage_groups(linkage,C,R,r,threshold,sizes,heights)
+        if linkage == "nj"
+            return nj_groups(C,R,r,threshold,sizes,heights)
+        end
+        update = linkage == "ward" ? ward_cost_update : average_cost_update
+        groups,merges = greedy_merge_groups(C,threshold,sizes;update=update)
+        return groups,merges,zeros(length(groups))
     end
 
 end
