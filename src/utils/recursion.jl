@@ -78,22 +78,26 @@ module Recursion
             threshold = nothing
         end
 
+        iteration_args = Dict(
+            "threshold" => threshold,
+            "global_sums" => global_sums
+        )
+
         partitioned_group_stratification(
             batches=batches,
             files=files,
-            threshold=threshold,
             label=label,
             partition_dir=partition_dir,
             invariant_args=invariant_args,
-            global_sums=global_sums
+            iteration_args=iteration_args
         )
 
         representatives_path,groups_path = group_aggregation(
             label=label,
-            threshold=threshold,
             input_path=input_path,
             partition_dir=partition_dir,
-            invariant_args=invariant_args
+            invariant_args=invariant_args,
+            iteration_args=iteration_args
         )
         exclusion_set = Set{String}([representatives_path])
         clean_directory(invariant_args["output-dir"],partition_dir,exclusion_set;keep_representatives=invariant_args["keep-intermediate-files"])
@@ -109,8 +113,6 @@ module Recursion
         for the latter.
         """
         @info "========== Starting encapsulated recursions..."
-
-        distance_function = map_distance_function(invariant_args["metric"])
 
         data_dict,info_dict = load_milk_binaries(representatives_path)
         groupsize_dict = info_dict.size
@@ -130,14 +132,9 @@ module Recursion
                 groupsize_dict=groupsize_dict,
                 spread_dict=spread_dict,
                 height_dict=height_dict,
-                perc=invariant_args["percentile"],
                 cache_dict=cache_dict,
-                cache_size=invariant_args["cache-size"],
-                size_weighted=invariant_args["size-weighted"],
-                distance_function=distance_function,
-                linkage=invariant_args["linkage"],
                 label=full_label,
-                output_dir=invariant_args["output-dir"]
+                invariant_args=invariant_args
             )
             n = length(data_dict)
 

@@ -24,14 +24,12 @@ module GroupStratification
            nj_stratification,
            update_cache
 
-    function partitioned_group_stratification(;batches,files,threshold,label,partition_dir,invariant_args,global_sums=nothing)
+    function partitioned_group_stratification(;batches,files,label,partition_dir,invariant_args,iteration_args)
         b = length(batches)
-        p = invariant_args["percentile"]
-        distance_function = map_distance_function(invariant_args["metric"])
         if (b == 1 || !invariant_args["hpc-mode"])
             pathlist = sort(files)
             start_time = time()
-            info_list = pmap(path -> stratification_process_distributed_execution(path,threshold,p,distance_function,invariant_args["linkage"],invariant_args["cache-size"],invariant_args["size-weighted"],partition_dir,global_sums), pathlist)
+            info_list = pmap(path -> stratification_process_distributed_execution(path,partition_dir,invariant_args,iteration_args), pathlist)
             GC.gc()
             elapsed_time = round((time()-start_time)/60,digits=2)
             if invariant_args["verbose"]
@@ -42,11 +40,10 @@ module GroupStratification
             submit_stratification_batch_array_jobs(
                 batches=batches,
                 files=files,
-                threshold=threshold,
                 label=label,
                 partition_dir=partition_dir,
                 invariant_args=invariant_args,
-                global_sums=global_sums
+                iteration_args=iteration_args
             )
         end
         return
@@ -54,48 +51,46 @@ module GroupStratification
 
     function batch_group_stratification_hpc_mode(;input_dir,parameters_path)
         parameters = read_stratification_parameters(parameters_path)
-        threshold = parameters["threshold"]
-        percentile = parameters["percentile"]
-        metric = parameters["metric"]
-        linkage = parameters["linkage"]
-        cache_size = parameters["cache-size"]
-        size_weighted = parameters["size-weighted"]
-        verbose = parameters["verbose"]
+        invariant_args = parameters["invariant_args"]
+        iteration_args = parameters["iteration_args"]
         output_dir = parameters["output-dir"]
-        global_sums = get(parameters,"global_sums",nothing)
-    
+
         @info "Starting distributed stratification process"
         @info "  $(nworkers()) workers"
         @info "  Input batch directory: $(input_dir)"
         @info "  Parameters: $(parameters_path)"
-        @info "  Threshold: $(threshold)"
-        @info "  Percentile: $(percentile)"
-        @info "  Metric: $(metric)"
-        @info "  Linkage: $(linkage)"
-        @info "  Cache size: $(cache_size)"
-        @info "  Size-weighted: $(size_weighted)"
+        @info "  Threshold: $(iteration_args["threshold"])"
+        @info "  Percentile: $(invariant_args["percentile"])"
+        @info "  Metric: $(invariant_args["metric"])"
+        @info "  Linkage: $(invariant_args["linkage"])"
+        @info "  Cache size: $(invariant_args["cache-size"])"
+        @info "  Size-weighted: $(invariant_args["size-weighted"])"
         @info "  Output directory: $(output_dir)"
         flush(stdout)
-
-        distance_function = map_distance_function(metric)
 
         @info "Initiating the pmap distributed call"
         flush(stdout)
         pathlist = sort(glob("*.ids",input_dir))
-        info_list = pmap(path -> stratification_process_distributed_execution(path,threshold,percentile,distance_function,linkage,cache_size,size_weighted,output_dir,global_sums), pathlist)
-        if verbose
+        info_list = pmap(path -> stratification_process_distributed_execution(path,output_dir,invariant_args,iteration_args), pathlist)
+        if invariant_args["verbose"]
             for info in info_list
                 @info info
             end
         end
     end
 
-    function stratification_process_direct_execution(;data_dict,groupsize_dict,spread_dict,height_dict,perc,cache_dict,cache_size,size_weighted,
-                                                      distance_function,linkage,label,output_dir)
+    function stratification_process_direct_execution(;data_dict,groupsize_dict,spread_dict,height_dict,cache_dict,label,invariant_args)
         """
         This is only called when performing direct execution of recursive iterations.
         In such cases, there is only a single file to work with, so no need to distribute computing.
         """
+        perc = invariant_args["percentile"]
+        linkage = invariant_args["linkage"]
+        cache_size = invariant_args["cache-size"]
+        size_weighted = invariant_args["size-weighted"]
+        output_dir = invariant_args["output-dir"]
+        distance_function = map_distance_function(invariant_args["metric"])
+
         start_time = time()
 
         n_comparisons = 0
@@ -210,7 +205,14 @@ module GroupStratification
         return updated_cache_dict
     end
 
-    function stratification_process_distributed_execution(path,threshold,perc,distance_function,linkage,cache_size,size_weighted,output_dir,global_sums)
+    function stratification_process_distributed_execution(path,output_dir,invariant_args,iteration_args)
+        threshold = iteration_args["threshold"]
+        global_sums = iteration_args["global_sums"]
+        perc = invariant_args["percentile"]
+        linkage = invariant_args["linkage"]
+        cache_size = invariant_args["cache-size"]
+        size_weighted = invariant_args["size-weighted"]
+        distance_function = map_distance_function(invariant_args["metric"])
 
         label = replace(basename(path),r"\.ids$" => "")
 

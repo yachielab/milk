@@ -42,7 +42,7 @@ module GroupAggregation
     """
     Aggregation of groups across partitions.
     """
-    function group_aggregation(;label,threshold,input_path,partition_dir,invariant_args)
+    function group_aggregation(;label,input_path,partition_dir,invariant_args,iteration_args)
         n_partitions = length(glob("*.groups.jsonl.gz",partition_dir))
         concat_representatives_path,concat_groups_path,n_groups = concatenating_aggregation(label,partition_dir,invariant_args)
         @info "\t$n_groups groups after concatenation across $(n_partitions) partitioned results."
@@ -57,14 +57,10 @@ module GroupAggregation
                 groups_path=groups_path,
                 concat_representatives_path=concat_representatives_path,
                 concat_groups_path=concat_groups_path,
-                threshold=threshold,
-                linkage=invariant_args["linkage"],
-                percentile=invariant_args["percentile"],
+                input_path=input_path,
                 label=label,
-                metric=invariant_args["metric"],
-                cache_size=invariant_args["cache-size"],
-                size_weighted=invariant_args["size-weighted"],
-                input_path=input_path
+                invariant_args=invariant_args,
+                iteration_args=iteration_args
             )
         else
             mv_milk_files(concat_representatives_path,representatives_path)
@@ -74,11 +70,16 @@ module GroupAggregation
         return representatives_path,groups_path
     end
 
-    function stratifying_aggregation(;representatives_path,groups_path,concat_representatives_path,concat_groups_path,threshold,
-                                        linkage,percentile,label,metric,cache_size,size_weighted,input_path)
-    
+    function stratifying_aggregation(;representatives_path,groups_path,concat_representatives_path,concat_groups_path,
+                                        input_path,label,invariant_args,iteration_args)
+        threshold = iteration_args["threshold"]
+        linkage = invariant_args["linkage"]
+        percentile = invariant_args["percentile"]
+        cache_size = invariant_args["cache-size"]
+        size_weighted = invariant_args["size-weighted"]
+        distance_function = map_distance_function(invariant_args["metric"])
+
         start_time = time()
-        distance_function = map_distance_function(metric)
         
         concat_representatives_dict,concat_info_dict = load_milk_binaries(concat_representatives_path)
         concat_groupsize_dict = concat_info_dict.size

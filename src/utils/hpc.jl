@@ -64,12 +64,12 @@ module HPC
         return script_path
     end
 
-    function submit_stratification_batch_array_jobs(;batches,files,threshold,label,partition_dir,invariant_args,global_sums=nothing)
+    function submit_stratification_batch_array_jobs(;batches,files,label,partition_dir,invariant_args,iteration_args)
         n = length(files) # number of .flag files to wait for
         array_inputs_path = joinpath(partition_dir,"batch_dirlist.txt")
         write_values_as_txt(batches,array_inputs_path)
         parameters_path = joinpath(partition_dir,"stratification_parameters.json")
-        write_stratification_parameters(parameters_path,threshold,partition_dir,invariant_args,global_sums)
+        write_stratification_parameters(parameters_path,partition_dir,invariant_args,iteration_args)
         script_path = instantiate_array_job_script(
             label=label,
             n_batches=length(batches),
@@ -111,18 +111,21 @@ module HPC
     #=
     settings every array job needs for one iteration's group stratification, written once by the main
     process into the partition directory (instead of passing each one through the job script)
+        invariant_args: run-wide settings, fixed for the whole run (built by instantiate_invariant_args in cli.jl)
+            grouping:     linkage, metric, percentile, size-weighted, cache-size
+            recursion:    sample-size, partition-size, merge-threshold, batch-size, seed
+            run:          threads, verbose, keep-intermediate-files, output-dir (the run's output directory)
+            HPC:          hpc-mode, job-scheduler, job-account, job-name, job-time, job-memory, environment-path
+        iteration_args: values computed once per iteration, before its partitions are grouped
+            threshold:    grouping threshold for this iteration (nothing if computed within a single partition)
+            global_sums:  neighbor joining only (otherwise nothing); sums over every object of the iteration:
+                          r, centroid_sum, sq_norm_sum, residual_spread_sum
     =#
-    function write_stratification_parameters(parameters_path,threshold,output_dir,invariant_args,global_sums)
+    function write_stratification_parameters(parameters_path,output_dir,invariant_args,iteration_args)
         parameters = Dict(
-            "threshold"     => threshold,
-            "percentile"    => invariant_args["percentile"],
-            "metric"        => invariant_args["metric"],
-            "linkage"       => invariant_args["linkage"],
-            "cache-size"    => invariant_args["cache-size"],
-            "size-weighted" => invariant_args["size-weighted"],
-            "verbose"       => invariant_args["verbose"],
-            "output-dir"    => output_dir,
-            "global_sums"   => global_sums
+            "invariant_args" => invariant_args,
+            "iteration_args" => iteration_args,
+            "output-dir"     => output_dir
         )
         open(parameters_path,"w") do io
             JSON.print(io,parameters,4)
