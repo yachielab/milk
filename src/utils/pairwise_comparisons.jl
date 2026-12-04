@@ -159,9 +159,8 @@ module PairwiseComparisons
         return C
     end
 
-    function determine_percentile_threshold_process(input_path,invariant_args,global_sums)
+    function determine_percentile_threshold_process(input_path,invariant_args,p,global_sums)
         metric = invariant_args["metric"]
-        p = invariant_args["percentile"]
         linkage = invariant_args["linkage"]
         size_weighted = invariant_args["size-weighted"]
         data_dict,info_dict = load_milk_binaries(input_path)
@@ -209,10 +208,10 @@ module PairwiseComparisons
         return threshold
     end
 
-    function determine_percentile_threshold(pathlist,invariant_args;global_sums=nothing)
+    function determine_percentile_threshold(pathlist,invariant_args,p;global_sums=nothing)
         """ distributed
         """
-        thresholds = pmap(path -> determine_percentile_threshold_process(path,invariant_args,global_sums),pathlist)
+        thresholds = pmap(path -> determine_percentile_threshold_process(path,invariant_args,p,global_sums),pathlist)
         filtered_thresholds = filter(!isnothing,thresholds)
         if isempty(filtered_thresholds)
             error("Unable to compute threshold due to all partitions having too few objects.")

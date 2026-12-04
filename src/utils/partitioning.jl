@@ -320,7 +320,7 @@ module Partitioning
             cached_binaries = Vector{Vector{Float32}}(undef,n_batch)
             if cache_flag
                 for j in 1:n_batch
-                    n_object_rows[j] = parse(Int,split(groups[j],'\t')[6]) # id, size, spread, radius, stage, n_cached
+                    n_object_rows[j] = parse(Int,split(groups[j],'\t')[6]) # id, size, spread, radius, stage, n_cached, height
                     cached_metadata[j] = [readline(inputs.cache_meta) for _ in 1:n_object_rows[j]]
                     cached_binaries[j] = read!(inputs.cache_bin,Vector{Float32}(undef,m*n_object_rows[j]))
                 end
@@ -370,7 +370,7 @@ module Partitioning
                 threshold_index_map[index] = mod1(k,n_threshold_files)
             end
             for t in 1:n_threshold_files
-                push!(threshold_pathlist,_partition_path(threshold_dir,label,t))
+                push!(threshold_pathlist,replace(_partition_path(threshold_dir,label,t),r"\.ids$" => ".threshold.ids"))
             end
         end
 
@@ -419,25 +419,28 @@ module Partitioning
 
     function partition_input_file(input_path,label,invariant_args)
         partition_dir = joinpath(invariant_args["output-dir"],"$(label).split")
-        threshold_dir = joinpath(partition_dir,"threshold_sample")
-        floor_dir = joinpath(partition_dir,"threshold_partitions")
-        mkpath(threshold_dir)
-        mkpath(floor_dir)
+        sample_dir = joinpath(partition_dir,"threshold_samples") # random samples (.threshold.ids) and sampled partitions (.floor.ids)
+        mkpath(sample_dir)
 
         rng = Xoshiro(invariant_args["seed"])
         partition_counter = Ref(0)
-        partition_file!(partition_counter,input_path,partition_dir,label,invariant_args,rng;threshold_dir=threshold_dir)
-        threshold_pathlist = sort(glob("*.ids",threshold_dir))
+        partition_file!(partition_counter,input_path,partition_dir,label,invariant_args,rng;threshold_dir=sample_dir)
+        threshold_pathlist = sort(glob("*.threshold.ids",sample_dir))
 
         # progress floor: a random subset of the final partitions (hard links survive batching); the threshold is raised
-        # to the smallest closest pair among them, so at least one pair merges every iteration
+        # to the mean of the sampled partitions' closest pairs, so at least one pair merges every iteration
         partition_paths = sort(glob("*.ids",partition_dir))
         for path in sample(rng,partition_paths,min(invariant_args["batch-size"],length(partition_paths));replace=false)
-            for file in (path,binary_path(path),group_meta_path(path),cache_meta_path(path),cache_binary_path(path))
-                isfile(file) && hardlink(file,joinpath(floor_dir,basename(file)))
+            floor_path = joinpath(sample_dir,replace(basename(path),r"\.ids$" => ".floor.ids"))
+            hardlink(path,floor_path)
+            hardlink(binary_path(path),binary_path(floor_path))
+            hardlink(group_meta_path(path),group_meta_path(floor_path))
+            if isfile(cache_meta_path(path))
+                hardlink(cache_meta_path(path),cache_meta_path(floor_path))
+                hardlink(cache_binary_path(path),cache_binary_path(floor_path))
             end
         end
-        floor_pathlist = sort(glob("*.ids",floor_dir))
+        floor_pathlist = sort(glob("*.floor.ids",sample_dir))
         return partition_dir,threshold_pathlist,floor_pathlist
     end
 

@@ -65,9 +65,8 @@ module Recursion
         flush(stdout)
         if length(files) > 1
             start_time = time()
-            threshold = determine_percentile_threshold(threshold_pathlist,invariant_args;global_sums=global_sums)
-            floor_args = merge(invariant_args,Dict("percentile"=>0.0)) # percentile 0 = each sampled partition's closest pair
-            floor = determine_percentile_threshold(floor_pathlist,floor_args;global_sums=global_sums)
+            threshold = determine_percentile_threshold(threshold_pathlist,invariant_args,invariant_args["percentile"];global_sums=global_sums)
+            floor = determine_percentile_threshold(floor_pathlist,invariant_args,0.0;global_sums=global_sums) # percentile 0 = each sampled partition's closest pair
             if floor > threshold
                 @info "\tThreshold raised to progress floor: $(floor) (closest pair among $(length(floor_pathlist)) partitions)"
                 threshold = floor
