@@ -5,8 +5,7 @@ module Recursion
     using ..PairwiseComparisons: determine_percentile_threshold
     using ..GroupAggregation: group_aggregation
     using ..GroupStratification: partitioned_group_stratification,stratification_process_direct_execution
-    using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,
-                          load_milk_cache,load_group_spreads,load_group_heights,binary_path,group_meta_path
+    using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,load_milk_cache,binary_path,group_meta_path
     using ..Partitioning: partition_input_file
 
     export recursive_processing_framework,
@@ -116,8 +115,8 @@ module Recursion
         n = length(data_dict)
 
         cache_dict = invariant_args["cache-size"] >= 1 ? load_milk_cache(representatives_path,data_dict,groupsize_dict) : nothing
-        spread_dict = load_group_spreads(representatives_path)
-        height_dict = load_group_heights(representatives_path)
+        spread_dict = info_dict.spread
+        height_dict = info_dict.height
         i = iteration
         full_label = "$(label).iteration_$(lpad(string(i),8,'0'))"
         while n > invariant_args["sample-size"]

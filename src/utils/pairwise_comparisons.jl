@@ -5,7 +5,7 @@ module PairwiseComparisons
     using Distances
     using Distributed
 
-    using ..FileHandling: load_milk_binaries,load_milk_cache,cache_meta_path,load_group_spreads
+    using ..FileHandling: load_milk_binaries,load_milk_cache,cache_meta_path
     using ..Linkage: compute_ward_cost_matrix,ward_percentile_threshold,compute_average_cost_matrix,
                      compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold
 
@@ -187,8 +187,7 @@ module PairwiseComparisons
             C = compute_ward_cost_matrix(D,sizes)
             threshold = ward_percentile_threshold(C,p)
         elseif linkage == "average"
-            spread_dict = load_group_spreads(input_path)
-            spreads = [spread_dict[id] for id in ids]
+            spreads = [info_dict.spread[id] for id in ids]
             C = compute_average_cost_matrix(D,spreads)
             threshold = ward_percentile_threshold(C,p)
         elseif linkage == "nj"

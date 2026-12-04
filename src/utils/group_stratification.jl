@@ -5,9 +5,8 @@ module GroupStratification
     using StatsBase: percentile
 
     using ..FileHandling: load_milk_binaries,write_milk_binaries,
-                          write_group_results,open_file_write,
-                          metadata_path,binary_path,group_meta_path,
-                          GroupCache,cache_meta_path,cache_binary_path,count_rows,load_milk_cache,load_group_spreads,load_group_heights
+                          write_group_results,open_file_write,metadata_path,binary_path,group_meta_path,
+                          GroupCache,cache_meta_path,cache_binary_path,count_rows,load_milk_cache
     using ..PairwiseComparisons: map_distance_function,compute_pairwise_distance_matrix,compute_euclidean_distance,size_weighted_distance_matrix
     using ..HPC: submit_stratification_batch_array_jobs,read_stratification_parameters
     using ..Linkage: compute_ward_cost_matrix,greedy_merge_groups,ward_percentile_threshold,compute_average_cost_matrix,
@@ -219,10 +218,10 @@ module GroupStratification
         start_time = time()
 
         n_comparisons = 0
-	    data_dict,info_dict = load_milk_binaries(path)
+        data_dict,info_dict = load_milk_binaries(path)
         groupsize_dict = info_dict.size
-        spread_dict = load_group_spreads(path)
-        height_dict = load_group_heights(path)
+        spread_dict = info_dict.spread
+        height_dict = info_dict.height
         cache_dict = cache_size >= 1 ? load_milk_cache(path,data_dict,groupsize_dict) : nothing
         if length(data_dict) < 2
             representatives_path = joinpath(output_dir,"$(label).representatives.ids")

@@ -28,8 +28,6 @@ module FileHandling
         load_milk_cache,
         jsonl_path,
         count_rows,
-        load_group_spreads,
-        load_group_heights,
         mv_milk_files,
         open_file_limit,
         rm_milk_files,
@@ -255,27 +253,6 @@ module FileHandling
 
     function get_iteration(ids_path)
         return parse(Int,split(split(basename(ids_path),"iteration_")[end],'.')[1])
-    end
-
-    function load_group_spreads(ids_path)
-        """ group id => spread (mean squared distance of the group's objects to its centroid) """
-        spread_dict = Dict{String,Float64}()
-        for line in eachline(group_meta_path(ids_path))
-            fields = split(line,'\t')
-            spread_dict[String(fields[1])] = parse(Float64,fields[3])
-        end
-        return spread_dict
-    end
-
-
-    function load_group_heights(ids_path)
-        """ group id => height (mean branch length from the group down to its leaves; 0 for a single cell) """
-        height_dict = Dict{String,Float64}()
-        for line in eachline(group_meta_path(ids_path))
-            fields = split(line,'\t')
-            height_dict[String(fields[1])] = parse(Float64,fields[7])
-        end
-        return height_dict
     end
 
     function write_milk_binaries(data_dict,groupsize_dict,ids_path;
