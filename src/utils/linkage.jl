@@ -3,7 +3,7 @@ module Linkage
     using StatsBase
     using LinearAlgebra
 
-    export ward_groups,
+    export greedy_merge_groups,
            ward_percentile_threshold,
            compute_ward_cost_matrix,
            compute_average_cost_matrix,
@@ -153,10 +153,34 @@ module Linkage
         return (n_i*c_ik + n_j*c_jk)/(n_i+n_j)
     end
 
-    function ward_groups(C,threshold,groupsizes;update=ward_cost_update)
+
+    """
+    One group's merges, numbered locally (as in a scipy linkage matrix):
+        children 1..m are the group's members in order, m+k is the group's k-th merge; the last merge is the group itself
+        input:  (parent, child_a, child_b, cost, branch_a, branch_b) with partition-wide node ids
+                (1..n = input objects, which are also the members' indices; n+1.. = merges)
+        output: (child_a, child_b, cost, branch_a, branch_b)
+    """
+    function local_merges(group,group_merges)
+        m = length(group)
+        local_ids = Dict(node => x for (x,node) in enumerate(group))
+        merges = Tuple[]
+        for (k,merge) in enumerate(group_merges)
+            parent,child_a,child_b,cost,branch_a,branch_b = merge
+            local_ids[parent] = m + k
+            push!(merges,(local_ids[child_a],local_ids[child_b],cost,branch_a,branch_b))
+        end
+        return merges
+    end
+
+    #=
+    Returns the groups and, per group, its merges in order (child_a, child_b, cost, nothing, nothing; see local_merges)
+        cost = sqrt of the squared merge cost (the threshold's scale); ward/average have no branch lengths
+    =#
+    function greedy_merge_groups(C,threshold,groupsizes;update=ward_cost_update)
         n = size(C,1)
         if n < 2
-            return [[1]]
+            return [[1]],[Tuple[]]
         end
 
         # tolerance: sqrt/square rounding of Float32 can land just below the cost it came from, blocking the final merge
@@ -164,6 +188,9 @@ module Linkage
 
         sizes = copy(groupsizes)
         groups_dict = Dict(i => [i] for i in 1:n)
+        node_ids = collect(1:n) # tree node id currently held by each matrix slot
+        merges_dict = Dict(i => Tuple[] for i in 1:n) # (parent, child_a, child_b, cost, branch_a, branch_b), partition-wide node ids
+        n_merges = 0
         active_groups = Set(findall(identify_connected_objects(C,max_cost)))
 
         #=
@@ -222,14 +249,25 @@ module Linkage
                 C[k,i] = c_update
             end
 
-            # merging j into i (arbitrary)
+            # record the merge (cost on the threshold's scale); the new node takes slot i, slot j is removed (merging j into i is arbitrary)
+            n_merges += 1
+            append!(merges_dict[i],merges_dict[j])
+            push!(merges_dict[i],(n + n_merges,node_ids[i],node_ids[j],sqrt(c_ij),nothing,nothing))
+            node_ids[i] = n + n_merges
             sizes[i] = N
             append!(groups_dict[i],groups_dict[j])
             pop!(groups_dict,j)
+            delete!(merges_dict,j)
             delete!(active_groups,j)
         end
 
-        return collect(values(groups_dict))
+        groups = Vector{Vector{Int}}()
+        merges = Vector{Vector{Tuple}}()
+        for slot in keys(groups_dict)
+            push!(groups,groups_dict[slot])
+            push!(merges,local_merges(groups_dict[slot],merges_dict[slot]))
+        end
+        return groups,merges
     end
 
 function _soft_kernel_density(D,sizes,threshold)
@@ -347,8 +385,7 @@ function _soft_kernel_density(D,sizes,threshold)
         C: NJ distance matrix
         R: global row sums (net divergence), r: global object count; both frozen at iteration start
         Q[i,j] = C[i,j] - (R[i] + R[j])/(r-2)
-    returns per group: member indices, joins in order (parent, child_a, child_b, branch_a, branch_b), height
-        node ids in joins: 1..n are input objects, n+1.. are earlier joins in this partition
+    returns per group: member indices, merges in order (child_a, child_b, cost = Q, branch_a, branch_b; see local_merges), height
     """
     function nj_groups(C,R,r,threshold,groupsizes,heights)
         n = size(C,1)
@@ -359,9 +396,9 @@ function _soft_kernel_density(D,sizes,threshold)
 
         node_ids = collect(1:n) # tree node id currently held by each matrix slot
         groups_dict = Dict(i => [i] for i in 1:n)
-        joins_dict = Dict(i => Tuple{Int,Int,Int,Float64,Float64}[] for i in 1:n)
+        merges_dict = Dict(i => Tuple[] for i in 1:n) # (parent, child_a, child_b, cost, branch_a, branch_b), partition-wide node ids
         active_groups = collect(1:n)
-        n_joins = 0
+        n_merges = 0
 
         while length(active_groups) > 1
 
@@ -377,6 +414,7 @@ function _soft_kernel_density(D,sizes,threshold)
                 j = active_groups[idx[2]]
             else
                 i,j = active_groups # last two objects of the whole tree
+                min_q = C[i,j] # Q is undefined for the last two objects: cost = their NJ distance
             end
 
             # branch lengths from i and j up to the new node
@@ -406,32 +444,32 @@ function _soft_kernel_density(D,sizes,threshold)
                 C[k,i] = C_merged
             end
 
-            # record the join; the new node takes slot i, slot j is removed
-            n_joins += 1
-            append!(joins_dict[i],joins_dict[j])
-            push!(joins_dict[i],(n + n_joins,node_ids[i],node_ids[j],branch_i,branch_j))
+            # record the merge; the new node takes slot i, slot j is removed
+            n_merges += 1
+            append!(merges_dict[i],merges_dict[j])
+            push!(merges_dict[i],(n + n_merges,node_ids[i],node_ids[j],min_q,branch_i,branch_j))
             append!(groups_dict[i],groups_dict[j])
-            delete!(joins_dict,j)
+            delete!(merges_dict,j)
             delete!(groups_dict,j)
 
             heights[i] = weight_i*(heights[i]+branch_i) + weight_j*(heights[j]+branch_j)
             sizes[i] = sizes[i] + sizes[j]
             R[i] = R_merged
-            node_ids[i] = n + n_joins
+            node_ids[i] = n + n_merges
 
             deleteat!(active_groups,findfirst(isequal(j),active_groups))
             r -= 1
         end
 
         groups = Vector{Vector{Int}}()
-        joins = Vector{Vector{Tuple{Int,Int,Int,Float64,Float64}}}()
+        merges = Vector{Vector{Tuple}}()
         group_heights = Float64[]
         for slot in keys(groups_dict)
             push!(groups,groups_dict[slot])
-            push!(joins,joins_dict[slot])
+            push!(merges,local_merges(groups_dict[slot],merges_dict[slot]))
             push!(group_heights,heights[slot])
         end
-        return groups,joins,group_heights
+        return groups,merges,group_heights
     end
 
 end

@@ -134,7 +134,7 @@ module FileHandling
     end
 
     function write_group_results(;path,label,stage,n_cached,n_input_objects,n_groups,groups,direct_groupsize_dict,
-                                  total_groupsize_dict,distances_dict,specificity_dict,threshold,n_comparisons,cache_dict=nothing,joins_dict=nothing)
+                                  total_groupsize_dict,distances_dict,specificity_dict,threshold,n_comparisons,cache_dict=nothing,merges_dict=nothing)
 
         write_group_metadata(
             path=path,
@@ -164,8 +164,8 @@ module FileHandling
                     group_info["cache_sizes"] = cache.subgroup_sizes
                     group_info["cache_radii"] = cache.subgroup_radii
                 end
-                if !isnothing(joins_dict)
-                    group_info["joins"] = joins_dict[representative_id] # (parent, child_a, child_b, branch_a, branch_b), in order
+                if !isnothing(merges_dict)
+                    group_info["merges"] = merges_dict[representative_id] # (child_a, child_b, cost, branch_a, branch_b) in order; children 1..m = members of "group", m+k = k-th merge
                 end
                 JSON.print(file,group_info)
                 println(file)

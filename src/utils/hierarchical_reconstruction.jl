@@ -26,6 +26,11 @@ module HierarchicalReconstruction
         return isempty(group_dict["specificity"]) ? "" : string(round(mean(group_dict["specificity"]); sigdigits=4))
     end
 
+    @inline function get_merge_cost(group_dict)
+        """ cost of the group's last merge (the group itself), on the threshold's scale; empty without merges
+        """
+        return (!haskey(group_dict,"merges") || isempty(group_dict["merges"])) ? "" : string(group_dict["merges"][end][3])
+    end
 
     function member_node_id(member,i,id_map,leaf_level,representative_id)
         """ node id of a member of a level-i group: the leaf itself at the first level, else its level-(i-1) node """
@@ -41,43 +46,38 @@ module HierarchicalReconstruction
 
     """
     Edges from a level-i group to its members (edges: source, target, branch_length)
-        without joins: one edge per member, no branch length
-        with joins (neighbor joining): a vertex per intermediate join (representative_id.k, intermediate = true)
-        and two edges per join with their branch lengths; the group's last join is the group itself
+        without merges (medoid, or a group of one): one edge per member, no branch length
+        with merges (ward, average, nj): rows (child_a, child_b, cost, branch_a, branch_b) in order; children 1..m are the
+        group's members, m+k is its k-th merge. Every merge but the last is an intermediate vertex (representative_id.k,
+        intermediate = true); the last merge is the group itself. Branch lengths are empty for ward/average (null)
     returns the next free id
     """
     function write_group_edges(vertices_io,edges_io,group_dict,group_id,i,threshold,id_map,size_dict,id;leaf_level=false)
         representative_id = group_dict["representative_id"]
-        if !haskey(group_dict,"joins") || isempty(group_dict["joins"])
-            for member in group_dict["group"]
+        members = group_dict["group"]
+        if !haskey(group_dict,"merges") || isempty(group_dict["merges"])
+            for member in members
                 println(edges_io,"$(group_id),$(member_node_id(member,i,id_map,leaf_level,representative_id)),")
             end
             return id
         end
 
-        join_node_ids = Dict{String,String}() # intermediate join name -> node id
-        for (parent,child_a,child_b,branch_a,branch_b) in group_dict["joins"]
-            child_ids = String[]
-            for child in (child_a,child_b)
-                if haskey(join_node_ids,child)
-                    push!(child_ids,join_node_ids[child])
-                else
-                    push!(child_ids,member_node_id(child,i,id_map,leaf_level,representative_id))
-                end
-            end
-
-            if parent == representative_id
+        merges = group_dict["merges"]
+        node_ids = [member_node_id(member,i,id_map,leaf_level,representative_id) for member in members] # members, then one per merge
+        for (k,merge) in enumerate(merges)
+            child_a,child_b,cost,branch_a,branch_b = merge
+            if k == length(merges)
                 parent_id = group_id
             else
                 parent_id = "I$(id)"
                 id += 1
-                join_node_ids[parent] = parent_id
-                size_dict[parent_id] = size_dict[child_ids[1]] + size_dict[child_ids[2]]
-                fields = [parent_id,parent,2,size_dict[parent_id],i,threshold,"","","",true]
+                size_dict[parent_id] = size_dict[node_ids[child_a]] + size_dict[node_ids[child_b]]
+                fields = [parent_id,"$(representative_id).$(k)",2,size_dict[parent_id],i,threshold,"","","",cost,true]
                 println(vertices_io,join(fields,","))
             end
-            println(edges_io,"$(parent_id),$(child_ids[1]),$(branch_a)")
-            println(edges_io,"$(parent_id),$(child_ids[2]),$(branch_b)")
+            push!(node_ids,parent_id)
+            println(edges_io,"$(parent_id),$(node_ids[child_a]),$(isnothing(branch_a) ? "" : branch_a)")
+            println(edges_io,"$(parent_id),$(node_ids[child_b]),$(isnothing(branch_b) ? "" : branch_b)")
         end
         return id
     end
@@ -102,7 +102,7 @@ module HierarchicalReconstruction
         id = 1
         open_file_write(vertices_path, gzip=true) do vertices_io
             open_file_write(edges_path, gzip=true) do edges_io
-                println(vertices_io,"node_id,representative_id,direct_group_size,total_group_size,iteration,threshold,spread,specificity,resolution,intermediate")
+                println(vertices_io,"node_id,representative_id,direct_group_size,total_group_size,iteration,threshold,spread,specificity,resolution,merge_cost,intermediate")
                 println(edges_io,"source,target,branch_length")
 
                 groups_path = pathlist[1]
@@ -118,7 +118,7 @@ module HierarchicalReconstruction
 
                         # instantiating leaves
                         for sample_id in group_dict["group"]
-                            println(vertices_io,"$(sample_id),$(sample_id),1,1,0,0,,,0,false")
+                            println(vertices_io,"$(sample_id),$(sample_id),1,1,0,0,,,0,,false")
                             size_dict[sample_id] = 1
                         end
                         size_dict[group_id] = group_dict["total_group_size"]
@@ -134,6 +134,7 @@ module HierarchicalReconstruction
                             get_spread(group_dict),
                             get_specificity(group_dict),
                             length(group_dict["distances"]), # resolution
+                            get_merge_cost(group_dict),
                             false # intermediate
                         ]
                         println(vertices_io,join(fields,","))
@@ -161,6 +162,7 @@ module HierarchicalReconstruction
                                 get_spread(group_dict),
                                 get_specificity(group_dict),
                                 length(group_dict["distances"]), # resolution
+                                get_merge_cost(group_dict),
                                 false # intermediate
                             ]
                             println(vertices_io,join(fields,","))
