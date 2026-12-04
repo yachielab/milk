@@ -25,10 +25,6 @@ module CLI
                 arg_type = Int
                 default = 10000
                 help = "Target (approximate) rows per partition (including cached cells when caching). Similarity-aware partitioning built using hierarchical k-means."
-            "--merge-threshold","-M"
-                arg_type = Int
-                default = 10000
-                help = "Threshold of when to carry out an additional merging stratification process (if exceeded, basic concatenation to join partitioned groups)"
             "--metric","-m"
                 arg_type = String
                 default = "euclidean"
@@ -139,7 +135,6 @@ module CLI
             "sample-size"      => args["sample-size"],
             "cache-size"       => args["cache-size"],
             "partition-size"   => args["partition-size"],
-            "merge-threshold"  => args["merge-threshold"],
             "percentile"       => args["percentile"],
             "metric"           => args["metric"],
             "linkage"          => args["linkage"],

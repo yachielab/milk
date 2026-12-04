@@ -113,7 +113,7 @@ module HPC
     process into the partition directory (instead of passing each one through the job script)
         invariant_args: run-wide settings, fixed for the whole run (built by instantiate_invariant_args in cli.jl)
             grouping:     linkage, metric, percentile, size-weighted, cache-size
-            recursion:    sample-size, partition-size, merge-threshold, batch-size, seed
+            recursion:    sample-size, partition-size, batch-size, seed
             run:          threads, verbose, keep-intermediate-files, output-dir (the run's output directory)
             HPC:          hpc-mode, job-scheduler, job-account, job-name, job-time, job-memory, environment-path
         iteration_args: values computed once per iteration, before its partitions are grouped

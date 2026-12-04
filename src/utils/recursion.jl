@@ -2,12 +2,11 @@ module Recursion
 
     using Logging
 
-    using ..PairwiseComparisons: determine_percentile_threshold,map_distance_function,compute_pairwise_distance_matrix
+    using ..PairwiseComparisons: determine_percentile_threshold
     using ..GroupAggregation: group_aggregation
     using ..GroupStratification: partitioned_group_stratification,stratification_process_direct_execution
     using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,
-                          write_group_results,load_milk_cache,load_group_spreads,load_group_heights,
-                          binary_path,group_meta_path
+                          load_milk_cache,load_group_spreads,load_group_heights,binary_path,group_meta_path
     using ..Partitioning: partition_input_file
 
     export recursive_processing_framework,
@@ -94,10 +93,8 @@ module Recursion
 
         representatives_path,groups_path = group_aggregation(
             label=label,
-            input_path=input_path,
             partition_dir=partition_dir,
-            invariant_args=invariant_args,
-            iteration_args=iteration_args
+            invariant_args=invariant_args
         )
         exclusion_set = Set{String}([representatives_path])
         clean_directory(invariant_args["output-dir"],partition_dir,exclusion_set;keep_representatives=invariant_args["keep-intermediate-files"])
