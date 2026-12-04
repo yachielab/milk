@@ -1,12 +1,11 @@
 module PairwiseComparisons
 
-    using StatsBase
     using Statistics
     using Distances
     using Distributed
 
     using ..FileHandling: load_milk_binaries,load_milk_cache,cache_meta_path
-    using ..Linkage: compute_ward_cost_matrix,ward_percentile_threshold,compute_average_cost_matrix,
+    using ..Linkage: compute_ward_cost_matrix,ward_percentile_threshold,upper_triangle_percentile,compute_average_cost_matrix,
                      compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold
 
     export map_distance_function,
@@ -142,7 +141,7 @@ module PairwiseComparisons
         for i in 1:n
             D[i,i] = 0
         end
-        threshold = compute_threshold ? percentile([D[i,j] for j in 2:n for i in 1:j-1],p) : nothing
+        threshold = compute_threshold ? upper_triangle_percentile(D,p) : nothing
         n_comparisons = div(n_rows*(n_rows-1),2)
         return D,index_map,threshold,n_comparisons
     end
@@ -201,8 +200,7 @@ module PairwiseComparisons
         elseif medoid_weighted
             sizes = [groupsize_dict[id] for id in ids]
             C = size_weighted_distance_matrix(D,sizes)
-            n = size(C,1)
-            threshold = percentile([C[i,j] for j in 2:n for i in 1:j-1],p)
+            threshold = upper_triangle_percentile(C,p)
         end
         return threshold
     end

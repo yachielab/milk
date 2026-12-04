@@ -105,43 +105,8 @@ module HierarchicalReconstruction
                 println(vertices_io,"node_id,representative_id,direct_group_size,total_group_size,iteration,threshold,spread,specificity,resolution,merge_cost,intermediate")
                 println(edges_io,"source,target,branch_length")
 
-                groups_path = pathlist[1]
-                i = extract_iteration(groups_path)+1
-                threshold = split(readline(metadata_path(groups_path)),'\t')[4]
-                open_file_read(groups_path,gzip=true) do file
-                    for line in eachline(file)
-                        group_dict = JSON.parse(line)
-                        group_label = string(group_dict["representative_id"],"|",i)
-                        id_map[group_label] = "I$(id)"
-                        id += 1
-                        group_id = id_map[group_label]
-
-                        # instantiating leaves
-                        for sample_id in group_dict["group"]
-                            println(vertices_io,"$(sample_id),$(sample_id),1,1,0,0,,,0,,false")
-                            size_dict[sample_id] = 1
-                        end
-                        size_dict[group_id] = group_dict["total_group_size"]
-                        id = write_group_edges(vertices_io,edges_io,group_dict,group_id,i,threshold,id_map,size_dict,id;leaf_level=true)
-        
-                        fields = [
-                            group_id,
-                            group_dict["representative_id"],
-                            group_dict["direct_group_size"],
-                            group_dict["total_group_size"],
-                            i,
-                            threshold,
-                            get_spread(group_dict),
-                            get_specificity(group_dict),
-                            length(group_dict["distances"]), # resolution
-                            get_merge_cost(group_dict),
-                            false # intermediate
-                        ]
-                        println(vertices_io,join(fields,","))
-                    end
-                end
-
-                for groups_path in pathlist[2:end]
+                for (k,groups_path) in enumerate(pathlist)
+                    leaf_level = k == 1 # the first level's members are the leaves
                     i = extract_iteration(groups_path)+1
                     threshold = split(readline(metadata_path(groups_path)),'\t')[4]
                     open_file_read(groups_path,gzip=true) do file
@@ -151,6 +116,13 @@ module HierarchicalReconstruction
                             id_map[group_label] = "I$(id)"
                             id += 1
                             group_id = id_map[group_label]
+
+                            if leaf_level # instantiating leaves
+                                for sample_id in group_dict["group"]
+                                    println(vertices_io,"$(sample_id),$(sample_id),1,1,0,0,,,0,,false")
+                                    size_dict[sample_id] = 1
+                                end
+                            end
 
                             fields = [
                                 group_id,
@@ -167,7 +139,7 @@ module HierarchicalReconstruction
                             ]
                             println(vertices_io,join(fields,","))
                             size_dict[group_id] = group_dict["total_group_size"]
-                            id = write_group_edges(vertices_io,edges_io,group_dict,group_id,i,threshold,id_map,size_dict,id)
+                            id = write_group_edges(vertices_io,edges_io,group_dict,group_id,i,threshold,id_map,size_dict,id;leaf_level=leaf_level)
                         end
                     end
                 end

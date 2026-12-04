@@ -5,6 +5,7 @@ module Linkage
 
     export greedy_merge_groups,
            ward_percentile_threshold,
+           upper_triangle_percentile,
            compute_ward_cost_matrix,
            compute_average_cost_matrix,
            average_cost_update,
@@ -65,9 +66,16 @@ module Linkage
         return a*d
     end
 
-    function ward_percentile_threshold(C,p)
+    """
+    Percentile p over the upper triangle of a square matrix (each pair once, diagonal excluded)
+    """
+    function upper_triangle_percentile(C,p)
         n = size(C,1)
-        return sqrt(percentile([C[i,j] for j in 2:n for i in 1:j-1],p))
+        return percentile([C[i,j] for j in 2:n for i in 1:j-1],p)
+    end
+
+    function ward_percentile_threshold(C,p)
+        return sqrt(upper_triangle_percentile(C,p))
     end
 
     function compute_ward_cost_matrix(D,groupsizes)

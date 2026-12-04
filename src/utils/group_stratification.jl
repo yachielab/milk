@@ -2,15 +2,13 @@ module GroupStratification
 
     using Glob
     using Distributed
-    using StatsBase: percentile
 
-    using ..FileHandling: load_milk_binaries,write_milk_binaries,
-                          write_group_results,open_file_write,metadata_path,binary_path,group_meta_path,
-                          GroupCache,cache_meta_path,cache_binary_path,count_rows,load_milk_cache
+    using ..FileHandling: load_milk_binaries,write_milk_binaries,write_group_results,open_file_write,metadata_path,
+                          rm_milk_files,GroupCache,count_rows,load_milk_cache
     using ..PairwiseComparisons: map_distance_function,compute_pairwise_distance_matrix,compute_euclidean_distance,size_weighted_distance_matrix
     using ..HPC: submit_stratification_batch_array_jobs,read_stratification_parameters
-    using ..Linkage: compute_ward_cost_matrix,greedy_merge_groups,ward_percentile_threshold,compute_average_cost_matrix,
-                     average_cost_update,threshold_bound_kmedoids,
+    using ..Linkage: compute_ward_cost_matrix,greedy_merge_groups,ward_percentile_threshold,upper_triangle_percentile,
+                     compute_average_cost_matrix,average_cost_update,threshold_bound_kmedoids,
                      compute_nj_distance_matrix,compute_divergences,nj_percentile_threshold,nj_groups
 
     export stratification_process_direct_execution,
@@ -249,11 +247,7 @@ module GroupStratification
                     n_comparisons=n_comparisons,
                     cache_dict=cache_dict
                 )
-                rm(path)
-                rm(binary_path(path))
-                rm(group_meta_path(path))
-                rm(cache_meta_path(path),force=true)
-                rm(cache_binary_path(path),force=true)
+                rm_milk_files(path)
             end
             info = "\t[$label] 1 group; $(length(data_dict) ) objects ($(length(data_dict) ) total); threshold: $threshold (predefined); 0 comparisons ($(nworkers()) CPU(s)); runtime: 0 seconds"
             touch(joinpath(output_dir,"$(label).flag"))
@@ -310,11 +304,7 @@ module GroupStratification
                 cache_dict=cache_dict,
                 merges_dict=merges_dict
             )
-            rm(path)
-            rm(binary_path(path))
-            rm(group_meta_path(path))
-            rm(cache_meta_path(path),force=true)
-            rm(cache_binary_path(path),force=true)
+            rm_milk_files(path)
             touch(joinpath(output_dir,"$(label).flag"))
             return info
         end
@@ -465,8 +455,7 @@ module GroupStratification
         radii = (isnothing(radius_dict) || size_weighted) ? zeros(length(ids)) : Float64[radius_dict[id] for id in ids]
         C     = size_weighted ? size_weighted_distance_matrix(D,sizes) : D
         if isnothing(threshold)
-            n = size(C,1)
-            threshold = percentile([C[i,j] for j in 2:n for i in 1:j-1],p)
+            threshold = upper_triangle_percentile(C,p)
         end
         medoid_dict = threshold_bound_kmedoids(C,sizes,threshold,radii=radii)
         medoids = collect(keys(medoid_dict))
