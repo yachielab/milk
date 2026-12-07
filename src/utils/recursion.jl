@@ -46,10 +46,9 @@ module Recursion
         if invariant_args["linkage"] == "nj"
             global_sums = compute_global_sums(input_path) # NJ: sums over every object of this iteration
         end
-
-        @info "\tDetermining threshold from $(length(threshold_pathlist)) random samples..."
-        flush(stdout)
         if length(files) > 1
+            @info "\tDetermining threshold from $(length(threshold_pathlist)) random samples..."
+            flush(stdout)
             start_time = time()
             threshold = determine_percentile_threshold(threshold_pathlist,invariant_args,invariant_args["percentile"];global_sums=global_sums)
             floor = determine_percentile_threshold(floor_pathlist,invariant_args,0.0;global_sums=global_sums,summary=minimum) # closest pair among the sampled partitions: guarantees one merge without overriding the percentile

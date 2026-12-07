@@ -160,8 +160,8 @@ module Linkage
 
     """
     NJ threshold = percentile p of q over all pairs
-        p = 0: the smallest q, by the same search and arithmetic as the grouping, so that pair always merges
-        p > 0: from inner products, one block of columns at a time (no n x n matrix)
+        same arithmetic as the grouping (nj_shifted_q), so the threshold is never below the smallest q and that pair always merges
+        p = 0: the smallest q by the pruned search (see nj_closest_pair)
         r <= 2: the last two objects of the whole tree, whose Q is undefined; threshold = their NJ distance
     """
     function nj_percentile_threshold(X,spreads,heights,r,centroid_sum,p)
@@ -174,13 +174,7 @@ module Linkage
         if p == 0
             return nj_closest_pair(sortperm(norms,rev=true),centered,sq_norms,norms,kappa,Inf)[3]
         end
-        q_values = sizehint!(Float64[],div(n*(n-1),2))
-        for block in Iterators.partition(2:n,1024)
-            G = transpose(centered)*view(centered,:,block)
-            for (y,j) in enumerate(block), i in 1:j-1
-                push!(q_values,-2*G[i,y] - kappa*(sq_norms[i]+sq_norms[j]))
-            end
-        end
+        q_values = [nj_shifted_q(centered,i,j,sq_norms,kappa) for j in 2:n for i in 1:j-1]
         return percentile(q_values,p)
     end
 
@@ -475,54 +469,23 @@ function _soft_kernel_density(D,sizes,threshold)
     end
 
     """
-    NJ for a set that is the whole iteration (direct execution): exact sequential NJ (UNJ). Each step joins the pair with the
-    smallest q at or below threshold, then mu, kappa and r are updated
+    NJ for one set of objects: mu, kappa and r stay at the iteration's values (the same in every partition) and are updated
+    between iterations. That makes q reducible
+        q(u,k) = w_i*q(i,k) + w_j*q(j,k) + kappa*w_i*w_j*|c_i - c_j|^2 >= min(q(i,k),q(j,k))
+    so the nearest-neighbor chain (see greedy_merge_groups) finds the same merges as always joining the smallest q;
+    an object with no partner at or below threshold stays a singleton group
+    r <= 2: the last two objects of the whole tree, whose q is undefined, simply join (see nj_join!)
     returns per group: member indices, merges in order (child_a, child_b, cost = q, branch_a, branch_b; see local_merges), height
     """
     function nj_groups(X,r,centroid_sum,threshold,groupsizes,spreads,heights)
         M,sizes,heights,residuals,node_ids,groups_dict,merges_dict = nj_state(X,groupsizes,spreads,heights)
-        centroid_sum = copy(centroid_sum)
-        centered = similar(M)
-        sq_norms = zeros(length(X))
-        norms = zeros(length(X))
-        active_groups = collect(eachindex(X))
-        n_merges = 0
-        while length(active_groups) > 1
-            if r > 2
-                centered .= M .- centroid_sum ./ r
-                for k in active_groups
-                    sq_norms[k] = sum(abs2,view(centered,:,k))
-                    norms[k] = sqrt(sq_norms[k])
-                end
-                order = active_groups[sortperm(norms[active_groups],rev=true)]
-                i,j,q = nj_closest_pair(order,centered,sq_norms,norms,2/(r-2),nextfloat(threshold))
-                if i == 0 # no pair at or below threshold
-                    break
-                end
-            else
-                i,j = active_groups
-                q = NaN # set in nj_join!
+        if r <= 2
+            if length(X) == 2
+                nj_join!(1,2,NaN,r,M,zeros(2),sizes,heights,residuals,node_ids,groups_dict,merges_dict,0)
             end
-            centroid_sum .-= view(M,:,i) .+ view(M,:,j)
-            n_merges = nj_join!(i,j,q,r,M,sq_norms,sizes,heights,residuals,node_ids,groups_dict,merges_dict,n_merges)
-            centroid_sum .+= view(M,:,i)
-            deleteat!(active_groups,findfirst(isequal(j),active_groups))
-            r -= 1
+            slots = collect(keys(groups_dict))
+            return [groups_dict[s] for s in slots],[local_merges(groups_dict[s],merges_dict[s]) for s in slots],heights[slots]
         end
-        slots = collect(keys(groups_dict))
-        return [groups_dict[s] for s in slots],[local_merges(groups_dict[s],merges_dict[s]) for s in slots],heights[slots]
-    end
-
-    """
-    NJ for one partition of a partitioned iteration: mu, kappa and r stay at the iteration's values (the same in every
-    partition), which makes q reducible
-        q(u,k) = w_i*q(i,k) + w_j*q(j,k) + kappa*w_i*w_j*|c_i - c_j|^2 >= min(q(i,k),q(j,k))
-    so the nearest-neighbor chain (see greedy_merge_groups) finds the same merges as always joining the smallest q;
-    an object with no partner at or below threshold stays a singleton group
-    returns per group: member indices, merges in order (child_a, child_b, cost = q, branch_a, branch_b; see local_merges), height
-    """
-    function nj_chain_groups(X,r,centroid_sum,threshold,groupsizes,spreads,heights)
-        M,sizes,heights,residuals,node_ids,groups_dict,merges_dict = nj_state(X,groupsizes,spreads,heights)
         mu = centroid_sum ./ r
         kappa = 2/(r-2)
         centered,sq_norms,norms = nj_centered(X,r,centroid_sum)
@@ -562,12 +525,11 @@ function _soft_kernel_density(D,sizes,threshold)
 
     """
     Groups of one set of objects for a centroid linkage, from centroid_linkage_costs
-        nj: exact NJ when the set is the whole iteration (r = its size: direct execution), frozen-q chain when partitioned
     returns per group: member indices, merges (see local_merges), height (nj; 0 otherwise)
     """
     function centroid_linkage_groups(linkage,C,X,r,centroid_sum,threshold,sizes,spreads,heights)
         if linkage == "nj"
-            return r == length(X) ? nj_groups(X,r,centroid_sum,threshold,sizes,spreads,heights) : nj_chain_groups(X,r,centroid_sum,threshold,sizes,spreads,heights)
+            return nj_groups(X,r,centroid_sum,threshold,sizes,spreads,heights)
         end
         update = linkage == "ward" ? ward_cost_update : average_cost_update
         groups,merges = greedy_merge_groups(C,threshold,sizes;update=update)
