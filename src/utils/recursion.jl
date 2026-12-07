@@ -52,7 +52,7 @@ module Recursion
         if length(files) > 1
             start_time = time()
             threshold = determine_percentile_threshold(threshold_pathlist,invariant_args,invariant_args["percentile"];global_sums=global_sums)
-            floor = determine_percentile_threshold(floor_pathlist,invariant_args,0.0;global_sums=global_sums) # percentile 0 = each sampled partition's closest pair
+            floor = determine_percentile_threshold(floor_pathlist,invariant_args,0.0;global_sums=global_sums,summary=minimum) # closest pair among the sampled partitions: guarantees one merge without overriding the percentile
             if floor > threshold
                 @info "\tThreshold raised to progress floor: $(floor) (closest pair among $(length(floor_pathlist)) partitions)"
                 threshold = floor

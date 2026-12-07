@@ -98,22 +98,70 @@ module Linkage
     end
 
     """
-    NJ on squared Euclidean centroid distances, written in centroids only (no distance matrix):
-        C[i,j] = ||c_i - c_j||^2 + a_i + a_j            NJ distance; a = spread - height
-        R_i    = sum of C[i,k] over the iteration's other objects
-        Q[i,j] = C[i,j] - (R_i + R_j)/(r-2)
-               = q[i,j] - 2*(dispersion + sum of a)/(r-2)
+    NJ on squared Euclidean centroid distances, in centroids only (no distance matrix). With a = spread - height,
+    mu = centroid_sum/r (global centroid, each object counts once) and kappa = 2/(r-2):
+        Q[i,j] = ||c_i - c_j||^2 + a_i + a_j - (R_i + R_j)/(r-2) = q[i,j] + (a term shared by all pairs)
         q[i,j] = -2*<c_i - mu, c_j - mu> - kappa*(||c_i - mu||^2 + ||c_j - mu||^2)
-            mu = centroid_sum/r (global centroid, each object counts once), kappa = 2/(r-2)
-    The dropped term is the same for every pair, so q picks the same pair as Q; MILK thresholds q, since that term
-    shifts as a partition merges and would otherwise move each partition's stopping point differently
+    q picks the same pair as Q; MILK thresholds q, whose scale does not shift as a partition merges
+        centered: columns c - mu; sq_norms: their squared norms
     """
-    function nj_shifted_q(centered_i,centered_j,sq_norm_i,sq_norm_j,kappa)
-        return -2*dot(centered_i,centered_j) - kappa*(sq_norm_i+sq_norm_j)
+    function nj_shifted_q(centered,i,j,sq_norms,kappa)
+        s = 0.0
+        @inbounds @simd for x in axes(centered,1)
+            s += centered[x,i]*centered[x,j]
+        end
+        return -2*s - kappa*(sq_norms[i]+sq_norms[j])
+    end
+
+    function nj_centered(X,r,centroid_sum)
+        centered = stack(X) .- centroid_sum ./ r
+        sq_norms = [sum(abs2,view(centered,:,k)) for k in axes(centered,2)]
+        return centered,sq_norms,sqrt.(sq_norms)
     end
 
     """
-    NJ threshold = percentile p of q over all pairs (see nj_shifted_q)
+    Nearest partner of i among candidates with q below min_q (start: partner j, 0 = none). Candidates are sorted by |c - mu|,
+    largest first, and the scan stops at the Cauchy-Schwarz bound
+        q[i,v] >= -2*|c_i - mu|*|c_v - mu| - kappa*(|c_i - mu|^2 + |c_v - mu|^2), which only rises as |c_v - mu| falls
+    (1+1e-12: rounding margin so the bound never cuts off the true minimum)
+    """
+    function nj_nearest_partner(i,candidates,centered,sq_norms,norms,kappa,min_q,j)
+        for v in candidates
+            if -2*norms[i]*norms[v]*(1+1e-12) - kappa*(sq_norms[i]+sq_norms[v]) >= min_q
+                break
+            end
+            q = v == i ? Inf : nj_shifted_q(centered,i,v,sq_norms,kappa)
+            if q < min_q
+                min_q = q
+                j = v
+            end
+        end
+        return j,min_q
+    end
+
+    """
+    Pair with the smallest q below min_q among order (sorted by |c - mu|, largest first); i = j = 0 if none
+        u's best possible q with a later (smaller) partner is -(2+2*kappa)*|c_u - mu|^2, so the scan stops once that reaches min_q
+    """
+    function nj_closest_pair(order,centered,sq_norms,norms,kappa,min_q)
+        i = 0
+        j = 0
+        for (x,u) in enumerate(order)
+            if -(2+2*kappa)*sq_norms[u]*(1+1e-12) >= min_q
+                break
+            end
+            v,min_q = nj_nearest_partner(u,view(order,x+1:length(order)),centered,sq_norms,norms,kappa,min_q,0)
+            if v != 0
+                i,j = u,v
+            end
+        end
+        return i,j,min_q
+    end
+
+    """
+    NJ threshold = percentile p of q over all pairs
+        p = 0: the smallest q, by the same search and arithmetic as the grouping, so that pair always merges
+        p > 0: from inner products, one block of columns at a time (no n x n matrix)
         r <= 2: the last two objects of the whole tree, whose Q is undefined; threshold = their NJ distance
     """
     function nj_percentile_threshold(X,spreads,heights,r,centroid_sum,p)
@@ -121,11 +169,19 @@ module Linkage
         if r <= 2
             return sum(abs2,X[1] .- X[2]) + (spreads[1]+spreads[2]) - (heights[1]+heights[2])
         end
-        mu = centroid_sum ./ r
         kappa = 2/(r-2)
-        centered = [x .- mu for x in X]
-        sq_norms = [sum(abs2,x) for x in centered]
-        return percentile([nj_shifted_q(centered[i],centered[j],sq_norms[i],sq_norms[j],kappa) for j in 2:n for i in 1:j-1],p)
+        centered,sq_norms,norms = nj_centered(X,r,centroid_sum)
+        if p == 0
+            return nj_closest_pair(sortperm(norms,rev=true),centered,sq_norms,norms,kappa,Inf)[3]
+        end
+        q_values = sizehint!(Float64[],div(n*(n-1),2))
+        for block in Iterators.partition(2:n,1024)
+            G = transpose(centered)*view(centered,:,block)
+            for (y,j) in enumerate(block), i in 1:j-1
+                push!(q_values,-2*G[i,y] - kappa*(sq_norms[i]+sq_norms[j]))
+            end
+        end
+        return percentile(q_values,p)
     end
 
     """
@@ -373,128 +429,145 @@ function _soft_kernel_density(D,sizes,threshold)
     end
 
     """
-    Sequential NJ (UNJ) without a distance matrix: join the pair with the smallest q (see nj_shifted_q), update, repeat
-    until the smallest q > threshold
-        X: centroids; r, centroid_sum: the iteration's object count and sum of centroids, then updated with this set's own joins
-    Exact search: q[i,j] >= -2*|c_i - mu|*|c_j - mu| - kappa*(|c_i - mu|^2 + |c_j - mu|^2) (Cauchy-Schwarz), so with
-    objects sorted by |c - mu|, largest first, each scan stops once that bound reaches the best q found
-    Exact UNJ update in centroids (same C as updating the NJ distance matrix):
-        merged centroid = weight_i*c_i + weight_j*c_j
-        merged a        = weight_i*(a_i - branch_i) + weight_j*(a_j - branch_j) + weight_i*weight_j*|c_i - c_j|^2
+    Per-slot NJ state: M (column k = centroid held by slot k), sizes, heights, a = spread - height, tree node ids,
+    members and merges (parent, child_a, child_b, cost, branch_a, branch_b; partition-wide node ids)
+    """
+    function nj_state(X,groupsizes,spreads,heights)
+        n = length(X)
+        return stack(X),Float64.(groupsizes),Float64.(heights),Float64.(spreads) .- heights,collect(1:n),
+               Dict(i => [i] for i in 1:n),Dict(i => Tuple[] for i in 1:n)
+    end
+
+    """
+    UNJ join of slots i and j (the new node takes slot i), given q and the r and |c - mu|^2 it was computed with:
+        branch_i        = pair distance/2 + (R_i - R_j)/(2*(r-2)), R_i - R_j = r*(|c_i - mu|^2 - |c_j - mu|^2) + (r-2)*(a_i - a_j)
+        merged centroid = w_i*c_i + w_j*c_j (w = share of cells)
+        merged a        = w_i*(a_i - branch_i) + w_j*(a_j - branch_j) + w_i*w_j*|c_i - c_j|^2 (exact: same as updating the NJ distances)
+    r <= 2: the last two objects of the whole tree; cost = their NJ distance, branches split evenly
+    returns the number of merges so far
+    """
+    function nj_join!(i,j,q,r,M,sq_norms,sizes,heights,residuals,node_ids,groups_dict,merges_dict,n_merges)
+        pair_sq_distance = sum(abs2,view(M,:,i) .- view(M,:,j))
+        pair_distance = max(pair_sq_distance + residuals[i] + residuals[j],0.0) # negative values (rare, after heights are subtracted) become 0
+        if r > 2
+            row_sum_diff = r*(sq_norms[i]-sq_norms[j]) + (r-2)*(residuals[i]-residuals[j])
+            branch_i = clamp(pair_distance/2 + row_sum_diff/(2*(r-2)),0.0,pair_distance)
+        else
+            q = pair_sq_distance + residuals[i] + residuals[j]
+            branch_i = pair_distance/2
+        end
+        branch_j = pair_distance - branch_i
+        w_i = sizes[i]/(sizes[i]+sizes[j])
+        w_j = sizes[j]/(sizes[i]+sizes[j])
+
+        residuals[i] = w_i*(residuals[i]-branch_i) + w_j*(residuals[j]-branch_j) + w_i*w_j*pair_sq_distance
+        heights[i] = w_i*(heights[i]+branch_i) + w_j*(heights[j]+branch_j)
+        sizes[i] += sizes[j]
+        M[:,i] .= w_i .* view(M,:,i) .+ w_j .* view(M,:,j)
+
+        n_merges += 1
+        n = length(node_ids)
+        append!(merges_dict[i],pop!(merges_dict,j))
+        push!(merges_dict[i],(n + n_merges,node_ids[i],node_ids[j],q,branch_i,branch_j))
+        append!(groups_dict[i],pop!(groups_dict,j))
+        node_ids[i] = n + n_merges
+        return n_merges
+    end
+
+    """
+    NJ for a set that is the whole iteration (direct execution): exact sequential NJ (UNJ). Each step joins the pair with the
+    smallest q at or below threshold, then mu, kappa and r are updated
     returns per group: member indices, merges in order (child_a, child_b, cost = q, branch_a, branch_b; see local_merges), height
     """
     function nj_groups(X,r,centroid_sum,threshold,groupsizes,spreads,heights)
-        n = length(X)
-        M = stack(X) # column k = centroid held by slot k
-        centered = similar(M)
+        M,sizes,heights,residuals,node_ids,groups_dict,merges_dict = nj_state(X,groupsizes,spreads,heights)
         centroid_sum = copy(centroid_sum)
-        sizes = Float64.(groupsizes)
-        heights = Float64.(heights)
-        residuals = Float64.(spreads) .- heights # a = spread - height
-        sq_norms = zeros(n)
-        norms = zeros(n)
-
-        node_ids = collect(1:n) # tree node id currently held by each slot
-        groups_dict = Dict(i => [i] for i in 1:n)
-        merges_dict = Dict(i => Tuple[] for i in 1:n) # (parent, child_a, child_b, cost, branch_a, branch_b), partition-wide node ids
-        active_groups = collect(1:n)
+        centered = similar(M)
+        sq_norms = zeros(length(X))
+        norms = zeros(length(X))
+        active_groups = collect(eachindex(X))
         n_merges = 0
-
         while length(active_groups) > 1
-
-            # find the pair with the smallest q
             if r > 2
-                mu = centroid_sum ./ r
-                kappa = 2/(r-2)
-                centered .= M .- mu
+                centered .= M .- centroid_sum ./ r
                 for k in active_groups
                     sq_norms[k] = sum(abs2,view(centered,:,k))
                     norms[k] = sqrt(sq_norms[k])
                 end
                 order = active_groups[sortperm(norms[active_groups],rev=true)]
-                min_q = Inf
-                i = 0
-                j = 0
-                # (1+1e-12): rounding margin so a bound never cuts off the true minimum
-                for (x,u) in enumerate(order)
-                    if -(2+2*kappa)*sq_norms[u]*(1+1e-12) >= min_q # best q any later partner of u could reach
-                        break
-                    end
-                    for v in view(order,x+1:length(order))
-                        if -2*norms[u]*norms[v]*(1+1e-12) - kappa*(sq_norms[u]+sq_norms[v]) >= min_q
-                            break
-                        end
-                        q = nj_shifted_q(view(centered,:,u),view(centered,:,v),sq_norms[u],sq_norms[v],kappa)
-                        if q < min_q
-                            min_q = q
-                            i = u
-                            j = v
-                        end
-                    end
-                end
-                if min_q > threshold
+                i,j,q = nj_closest_pair(order,centered,sq_norms,norms,2/(r-2),nextfloat(threshold))
+                if i == 0 # no pair at or below threshold
                     break
                 end
             else
-                i,j = active_groups # last two objects of the whole tree
+                i,j = active_groups
+                q = NaN # set in nj_join!
             end
-
-            # branch lengths from i and j up to the new node
-            pair_sq_distance = sum(abs2,view(M,:,i) .- view(M,:,j))
-            pair_distance = max(pair_sq_distance + residuals[i] + residuals[j],0.0) # negative values (rare, after heights are subtracted) become 0
-            if r > 2
-                row_sum_diff = r*(sq_norms[i]-sq_norms[j]) + (r-2)*(residuals[i]-residuals[j]) # R_i - R_j
-                branch_i = clamp(pair_distance/2 + row_sum_diff/(2*(r-2)),0.0,pair_distance)
-            else
-                min_q = pair_sq_distance + residuals[i] + residuals[j] # Q is undefined for the last two objects: cost = their NJ distance
-                branch_i = pair_distance/2
-            end
-            branch_j = pair_distance - branch_i
-
-            # each child's share of the new node, by cell count (UNJ)
-            weight_i = sizes[i]/(sizes[i]+sizes[j])
-            weight_j = sizes[j]/(sizes[i]+sizes[j])
-
-            # new node: centroid, a, and the iteration's centroid sum
-            merged_centroid = weight_i .* view(M,:,i) .+ weight_j .* view(M,:,j)
-            residuals[i] = weight_i*(residuals[i]-branch_i) + weight_j*(residuals[j]-branch_j) + weight_i*weight_j*pair_sq_distance
-            centroid_sum .+= merged_centroid .- view(M,:,i) .- view(M,:,j)
-            M[:,i] .= merged_centroid
-
-            # record the merge; the new node takes slot i, slot j is removed
-            n_merges += 1
-            append!(merges_dict[i],merges_dict[j])
-            push!(merges_dict[i],(n + n_merges,node_ids[i],node_ids[j],min_q,branch_i,branch_j))
-            append!(groups_dict[i],groups_dict[j])
-            delete!(merges_dict,j)
-            delete!(groups_dict,j)
-
-            heights[i] = weight_i*(heights[i]+branch_i) + weight_j*(heights[j]+branch_j)
-            sizes[i] = sizes[i] + sizes[j]
-            node_ids[i] = n + n_merges
-
+            centroid_sum .-= view(M,:,i) .+ view(M,:,j)
+            n_merges = nj_join!(i,j,q,r,M,sq_norms,sizes,heights,residuals,node_ids,groups_dict,merges_dict,n_merges)
+            centroid_sum .+= view(M,:,i)
             deleteat!(active_groups,findfirst(isequal(j),active_groups))
             r -= 1
         end
+        slots = collect(keys(groups_dict))
+        return [groups_dict[s] for s in slots],[local_merges(groups_dict[s],merges_dict[s]) for s in slots],heights[slots]
+    end
 
-        groups = Vector{Vector{Int}}()
-        merges = Vector{Vector{Tuple}}()
-        group_heights = Float64[]
-        for slot in keys(groups_dict)
-            push!(groups,groups_dict[slot])
-            push!(merges,local_merges(groups_dict[slot],merges_dict[slot]))
-            push!(group_heights,heights[slot])
+    """
+    NJ for one partition of a partitioned iteration: mu, kappa and r stay at the iteration's values (the same in every
+    partition), which makes q reducible
+        q(u,k) = w_i*q(i,k) + w_j*q(j,k) + kappa*w_i*w_j*|c_i - c_j|^2 >= min(q(i,k),q(j,k))
+    so the nearest-neighbor chain (see greedy_merge_groups) finds the same merges as always joining the smallest q;
+    an object with no partner at or below threshold stays a singleton group
+    returns per group: member indices, merges in order (child_a, child_b, cost = q, branch_a, branch_b; see local_merges), height
+    """
+    function nj_chain_groups(X,r,centroid_sum,threshold,groupsizes,spreads,heights)
+        M,sizes,heights,residuals,node_ids,groups_dict,merges_dict = nj_state(X,groupsizes,spreads,heights)
+        mu = centroid_sum ./ r
+        kappa = 2/(r-2)
+        centered,sq_norms,norms = nj_centered(X,r,centroid_sum)
+        active_groups = sortperm(norms,rev=true) # kept sorted by |c - mu|, largest first
+        n_merges = 0
+        chain = Int[]
+        while length(active_groups) > 1
+            if isempty(chain)
+                push!(chain,active_groups[1])
+            end
+            i = chain[end]
+            previous = length(chain) >= 2 ? chain[end-1] : 0
+            q = previous == 0 ? nextfloat(threshold) : nj_shifted_q(centered,i,previous,sq_norms,kappa)
+            j,q = nj_nearest_partner(i,active_groups,centered,sq_norms,norms,kappa,q,previous)
+            if j == 0 # no partner at or below threshold (only possible when the chain is [i])
+                pop!(chain)
+                deleteat!(active_groups,findfirst(isequal(i),active_groups))
+                continue
+            elseif j != previous
+                push!(chain,j)
+                continue
+            end
+
+            # i and j are mutually nearest partners
+            pop!(chain)
+            pop!(chain)
+            n_merges = nj_join!(i,j,q,r,M,sq_norms,sizes,heights,residuals,node_ids,groups_dict,merges_dict,n_merges)
+            centered[:,i] .= view(M,:,i) .- mu
+            sq_norms[i] = sum(abs2,view(centered,:,i))
+            norms[i] = sqrt(sq_norms[i])
+            filter!(k -> k != i && k != j,active_groups)
+            insert!(active_groups,searchsortedfirst(norms[active_groups],norms[i],rev=true),i)
         end
-        return groups,merges,group_heights
+        slots = collect(keys(groups_dict))
+        return [groups_dict[s] for s in slots],[local_merges(groups_dict[s],merges_dict[s]) for s in slots],heights[slots]
     end
 
     """
     Groups of one set of objects for a centroid linkage, from centroid_linkage_costs
+        nj: exact NJ when the set is the whole iteration (r = its size: direct execution), frozen-q chain when partitioned
     returns per group: member indices, merges (see local_merges), height (nj; 0 otherwise)
     """
     function centroid_linkage_groups(linkage,C,X,r,centroid_sum,threshold,sizes,spreads,heights)
         if linkage == "nj"
-            return nj_groups(X,r,centroid_sum,threshold,sizes,spreads,heights)
+            return r == length(X) ? nj_groups(X,r,centroid_sum,threshold,sizes,spreads,heights) : nj_chain_groups(X,r,centroid_sum,threshold,sizes,spreads,heights)
         end
         update = linkage == "ward" ? ward_cost_update : average_cost_update
         groups,merges = greedy_merge_groups(C,threshold,sizes;update=update)

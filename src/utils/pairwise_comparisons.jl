@@ -183,7 +183,7 @@ module PairwiseComparisons
         return threshold
     end
 
-    function determine_percentile_threshold(pathlist,invariant_args,p;global_sums=nothing)
+    function determine_percentile_threshold(pathlist,invariant_args,p;global_sums=nothing,summary=mean)
         """ distributed
         """
         thresholds = pmap(path -> determine_percentile_threshold_process(path,invariant_args,p,global_sums),pathlist)
@@ -192,7 +192,7 @@ module PairwiseComparisons
             error("Unable to compute threshold due to all partitions having too few objects.")
         end
         GC.gc() 
-        return mean(filtered_thresholds)
+        return summary(filtered_thresholds)
     end
 
 end

@@ -27,6 +27,9 @@ module GroupStratification
             elapsed_time = round((time()-start_time)/60,digits=2)
             if invariant_args["verbose"]
                 @info "\tPartitioned group stratification complete! $elapsed_time min to proceses $(length(files)) files"
+                for info in info_list
+                    @info info
+                end
             end
         else
             @info "\tSubmitting $b batches as an array job..."
