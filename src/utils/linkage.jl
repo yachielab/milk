@@ -78,7 +78,6 @@ module Linkage
         return C
     end
 
-
     """
     Average linkage on squared Euclidean distance (UPGMA on d^2):
         cost(i,j) = mean squared distance over all cell pairs between groups i and j
@@ -98,48 +97,35 @@ module Linkage
         return C
     end
 
+    """
+    NJ on squared Euclidean centroid distances, written in centroids only (no distance matrix):
+        C[i,j] = ||c_i - c_j||^2 + a_i + a_j            NJ distance; a = spread - height
+        R_i    = sum of C[i,k] over the iteration's other objects
+        Q[i,j] = C[i,j] - (R_i + R_j)/(r-2)
+               = q[i,j] - 2*(dispersion + sum of a)/(r-2)
+        q[i,j] = -2*<c_i - mu, c_j - mu> - kappa*(||c_i - mu||^2 + ||c_j - mu||^2)
+            mu = centroid_sum/r (global centroid, each object counts once), kappa = 2/(r-2)
+    The dropped term is the same for every pair, so q picks the same pair as Q; MILK thresholds q, since that term
+    shifts as a partition merges and would otherwise move each partition's stopping point differently
+    """
+    function nj_shifted_q(centered_i,centered_j,sq_norm_i,sq_norm_j,kappa)
+        return -2*dot(centered_i,centered_j) - kappa*(sq_norm_i+sq_norm_j)
+    end
 
     """
-    NJ distance on squared Euclidean centroid distances D:
-        C[i,j] = D[i,j]^2 + (spread_i - height_i) + (spread_j - height_j)
-               = mean squared distance between the cells of i and j, minus branch length already used inside each
+    NJ threshold = percentile p of q over all pairs (see nj_shifted_q)
+        r <= 2: the last two objects of the whole tree, whose Q is undefined; threshold = their NJ distance
     """
-    function compute_nj_distance_matrix(D,spreads,heights)
-        n = size(D,1)
-        C = zeros(Float64,n,n)
-        for j in 2:n
-            for i in 1:j-1
-                c = D[i,j]^2 + (spreads[i]+spreads[j]) - (heights[i]+heights[j])
-                C[i,j] = c
-                C[j,i] = c
-            end
+    function nj_percentile_threshold(X,spreads,heights,r,centroid_sum,p)
+        n = length(X)
+        if r <= 2
+            return sum(abs2,X[1] .- X[2]) + (spreads[1]+spreads[2]) - (heights[1]+heights[2])
         end
-        return C
-    end
-
-    """
-    Global NJ row sums (net divergence) R_i = sum of C[i,j] over all objects of the iteration (j != i),
-    from the iteration's global sums only:
-        r                   = number of objects
-        centroid_sum        = sum of object centroids
-        sq_norm_sum         = sum of squared centroid norms
-        residual_spread_sum = sum of (spread - height)
-    R_i = r*||c_i - mu||^2 + dispersion + (r-2)*(spread_i - height_i) + residual_spread_sum
-        mu = centroid_sum/r (unweighted: each object counts once)
-        dispersion = sum of ||c - mu||^2 = sq_norm_sum - r*||mu||^2
-    """
-    function compute_divergences(X,spreads,heights,r,centroid_sum,sq_norm_sum,residual_spread_sum)
-        mu = centroid_sum ./ r # global centroid
-        dispersion = sq_norm_sum - r*dot(mu,mu) # global centroid dispersion
-        return [r*sum(abs2,X[i] .- mu) + dispersion + (r-2)*(spreads[i]-heights[i]) + residual_spread_sum for i in eachindex(X)]
-    end
-
-    """
-    NJ criterion Q[i,j] = C[i,j] - (R_i + R_j)/(r-2); threshold = percentile p of Q over all pairs
-    """
-    function nj_percentile_threshold(C,R,r,p)
-        n = size(C,1)
-        return percentile([C[i,j]-(R[i]+R[j])/(r-2) for j in 2:n for i in 1:j-1],p)
+        mu = centroid_sum ./ r
+        kappa = 2/(r-2)
+        centered = [x .- mu for x in X]
+        sq_norms = [sum(abs2,x) for x in centered]
+        return percentile([nj_shifted_q(centered[i],centered[j],sq_norms[i],sq_norms[j],kappa) for j in 2:n for i in 1:j-1],p)
     end
 
     """
@@ -154,37 +140,30 @@ module Linkage
     Costs of one set of objects for a centroid linkage, and the threshold if none is given (threshold = nothing)
         ward:    C = squared Ward merge cost; threshold = sqrt of percentile p of C
         average: C = mean squared distance between the cells of two objects (UPGMA); threshold = sqrt of percentile p of C
-        nj:      C = NJ distance; R = row sums over the whole iteration, r = its object count, from global_sums
-                 (global_sums = nothing: this set is the whole iteration, so they are computed here); threshold = percentile p of Q
+        nj:      no C (D = nothing); r = the iteration's object count, centroid_sum = sum of its centroids, from global_sums
+                 (global_sums = nothing: this set is the whole iteration, so they are computed here); threshold = percentile p of q
     D: Euclidean centroid distances; X: centroids (Float64); sizes, spreads, heights: per object
-    returns C, R, r, threshold (R and r are nothing except for nj)
+    returns C, r, centroid_sum, threshold (C is nothing for nj; r and centroid_sum are nothing except for nj)
     """
     function centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,threshold,p,global_sums)
-        R = nothing
+        C = nothing
         r = nothing
+        centroid_sum = nothing
         if linkage == "ward"
             C = compute_ward_cost_matrix(D,sizes)
         elseif linkage == "average"
             C = compute_average_cost_matrix(D,spreads)
+        elseif isnothing(global_sums)
+            r = length(X)
+            centroid_sum = sum(X)
         else
-            if isnothing(global_sums)
-                r = length(X)
-                centroid_sum = sum(X)
-                sq_norm_sum = sum(sum(abs2,x) for x in X)
-                residual_spread_sum = sum(spreads) - sum(heights)
-            else
-                r = global_sums["r"]
-                centroid_sum = Float64.(global_sums["centroid_sum"])
-                sq_norm_sum = global_sums["sq_norm_sum"]
-                residual_spread_sum = global_sums["residual_spread_sum"]
-            end
-            C = compute_nj_distance_matrix(D,spreads,heights)
-            R = compute_divergences(X,spreads,heights,r,centroid_sum,sq_norm_sum,residual_spread_sum)
+            r = global_sums["r"]
+            centroid_sum = Float64.(global_sums["centroid_sum"])
         end
         if isnothing(threshold)
-            threshold = linkage == "nj" ? nj_percentile_threshold(C,R,r,p) : ward_percentile_threshold(C,p)
+            threshold = linkage == "nj" ? nj_percentile_threshold(X,spreads,heights,r,centroid_sum,p) : ward_percentile_threshold(C,p)
         end
-        return C,R,r,threshold
+        return C,r,centroid_sum,threshold
     end
 
     """
@@ -394,36 +373,28 @@ function _soft_kernel_density(D,sizes,threshold)
     end
 
     """
-    UNJ reduction: NJ distance from the merged node (i+j) to another object k
-        each child's distance to k, minus its own branch up to the merged node, weighted by its share of cells
+    Sequential NJ (UNJ) without a distance matrix: join the pair with the smallest q (see nj_shifted_q), update, repeat
+    until the smallest q > threshold
+        X: centroids; r, centroid_sum: the iteration's object count and sum of centroids, then updated with this set's own joins
+    Exact search: q[i,j] >= -2*|c_i - mu|*|c_j - mu| - kappa*(|c_i - mu|^2 + |c_j - mu|^2) (Cauchy-Schwarz), so with
+    objects sorted by |c - mu|, largest first, each scan stops once that bound reaches the best q found
+    Exact UNJ update in centroids (same C as updating the NJ distance matrix):
+        merged centroid = weight_i*c_i + weight_j*c_j
+        merged a        = weight_i*(a_i - branch_i) + weight_j*(a_j - branch_j) + weight_i*weight_j*|c_i - c_j|^2
+    returns per group: member indices, merges in order (child_a, child_b, cost = q, branch_a, branch_b; see local_merges), height
     """
-    function nj_distance_update(c_ik,c_jk,branch_i,branch_j,weight_i,weight_j)
-        return weight_i*(c_ik-branch_i) + weight_j*(c_jk-branch_j)
-    end
-
-    """
-    Row sum (net divergence) of the merged node (i+j): nj_distance_update summed over the r-2 other objects
-        R_i - c_ij = i's distances to every object except j; its branch is subtracted once per other object
-    """
-    function nj_row_sum_update(R_i,R_j,c_ij,branch_i,branch_j,weight_i,weight_j,r)
-        return weight_i*(R_i-c_ij-(r-2)*branch_i) + weight_j*(R_j-c_ij-(r-2)*branch_j)
-    end
-
-    """
-    Sequential NJ (UNJ): join the pair with the smallest Q, update, repeat until the smallest Q > threshold
-        C: NJ distance matrix
-        R: global row sums (net divergence), r: global object count; both frozen at iteration start
-        Q[i,j] = C[i,j] - (R[i] + R[j])/(r-2)
-    returns per group: member indices, merges in order (child_a, child_b, cost = Q, branch_a, branch_b; see local_merges), height
-    """
-    function nj_groups(C,R,r,threshold,groupsizes,heights)
-        n = size(C,1)
-        C = copy(C)
-        R = copy(R)
+    function nj_groups(X,r,centroid_sum,threshold,groupsizes,spreads,heights)
+        n = length(X)
+        M = stack(X) # column k = centroid held by slot k
+        centered = similar(M)
+        centroid_sum = copy(centroid_sum)
         sizes = Float64.(groupsizes)
         heights = Float64.(heights)
+        residuals = Float64.(spreads) .- heights # a = spread - height
+        sq_norms = zeros(n)
+        norms = zeros(n)
 
-        node_ids = collect(1:n) # tree node id currently held by each matrix slot
+        node_ids = collect(1:n) # tree node id currently held by each slot
         groups_dict = Dict(i => [i] for i in 1:n)
         merges_dict = Dict(i => Tuple[] for i in 1:n) # (parent, child_a, child_b, cost, branch_a, branch_b), partition-wide node ids
         active_groups = collect(1:n)
@@ -431,26 +402,51 @@ function _soft_kernel_density(D,sizes,threshold)
 
         while length(active_groups) > 1
 
-            # find the pair with the smallest Q
+            # find the pair with the smallest q
             if r > 2
-                Q = C[active_groups,active_groups] .- (R[active_groups] .+ R[active_groups]') ./ (r-2)
-                Q[diagind(Q)] .= Inf
-                min_q,idx = findmin(Q)
+                mu = centroid_sum ./ r
+                kappa = 2/(r-2)
+                centered .= M .- mu
+                for k in active_groups
+                    sq_norms[k] = sum(abs2,view(centered,:,k))
+                    norms[k] = sqrt(sq_norms[k])
+                end
+                order = active_groups[sortperm(norms[active_groups],rev=true)]
+                min_q = Inf
+                i = 0
+                j = 0
+                # (1+1e-12): rounding margin so a bound never cuts off the true minimum
+                for (x,u) in enumerate(order)
+                    if -(2+2*kappa)*sq_norms[u]*(1+1e-12) >= min_q # best q any later partner of u could reach
+                        break
+                    end
+                    for v in view(order,x+1:length(order))
+                        if -2*norms[u]*norms[v]*(1+1e-12) - kappa*(sq_norms[u]+sq_norms[v]) >= min_q
+                            break
+                        end
+                        q = nj_shifted_q(view(centered,:,u),view(centered,:,v),sq_norms[u],sq_norms[v],kappa)
+                        if q < min_q
+                            min_q = q
+                            i = u
+                            j = v
+                        end
+                    end
+                end
                 if min_q > threshold
                     break
                 end
-                i = active_groups[idx[1]]
-                j = active_groups[idx[2]]
             else
                 i,j = active_groups # last two objects of the whole tree
-                min_q = C[i,j] # Q is undefined for the last two objects: cost = their NJ distance
             end
 
             # branch lengths from i and j up to the new node
-            pair_distance = max(C[i,j],0.0) # negative values (rare, after heights are subtracted) become 0
+            pair_sq_distance = sum(abs2,view(M,:,i) .- view(M,:,j))
+            pair_distance = max(pair_sq_distance + residuals[i] + residuals[j],0.0) # negative values (rare, after heights are subtracted) become 0
             if r > 2
-                branch_i = clamp(pair_distance/2 + (R[i]-R[j])/(2*(r-2)),0.0,pair_distance)
+                row_sum_diff = r*(sq_norms[i]-sq_norms[j]) + (r-2)*(residuals[i]-residuals[j]) # R_i - R_j
+                branch_i = clamp(pair_distance/2 + row_sum_diff/(2*(r-2)),0.0,pair_distance)
             else
+                min_q = pair_sq_distance + residuals[i] + residuals[j] # Q is undefined for the last two objects: cost = their NJ distance
                 branch_i = pair_distance/2
             end
             branch_j = pair_distance - branch_i
@@ -459,19 +455,11 @@ function _soft_kernel_density(D,sizes,threshold)
             weight_i = sizes[i]/(sizes[i]+sizes[j])
             weight_j = sizes[j]/(sizes[i]+sizes[j])
 
-            # row sum of the new node: computed first, since the loop below overwrites C[i,k]
-            R_merged = nj_row_sum_update(R[i],R[j],C[i,j],branch_i,branch_j,weight_i,weight_j,r)
-
-            # distance from the new node to every other object; update their row sums
-            for k in active_groups
-                if k == i || k == j
-                    continue
-                end
-                C_merged = nj_distance_update(C[i,k],C[j,k],branch_i,branch_j,weight_i,weight_j)
-                R[k] = R[k] - C[i,k] - C[j,k] + C_merged
-                C[i,k] = C_merged
-                C[k,i] = C_merged
-            end
+            # new node: centroid, a, and the iteration's centroid sum
+            merged_centroid = weight_i .* view(M,:,i) .+ weight_j .* view(M,:,j)
+            residuals[i] = weight_i*(residuals[i]-branch_i) + weight_j*(residuals[j]-branch_j) + weight_i*weight_j*pair_sq_distance
+            centroid_sum .+= merged_centroid .- view(M,:,i) .- view(M,:,j)
+            M[:,i] .= merged_centroid
 
             # record the merge; the new node takes slot i, slot j is removed
             n_merges += 1
@@ -483,7 +471,6 @@ function _soft_kernel_density(D,sizes,threshold)
 
             heights[i] = weight_i*(heights[i]+branch_i) + weight_j*(heights[j]+branch_j)
             sizes[i] = sizes[i] + sizes[j]
-            R[i] = R_merged
             node_ids[i] = n + n_merges
 
             deleteat!(active_groups,findfirst(isequal(j),active_groups))
@@ -505,13 +492,12 @@ function _soft_kernel_density(D,sizes,threshold)
     Groups of one set of objects for a centroid linkage, from centroid_linkage_costs
     returns per group: member indices, merges (see local_merges), height (nj; 0 otherwise)
     """
-    function centroid_linkage_groups(linkage,C,R,r,threshold,sizes,heights)
+    function centroid_linkage_groups(linkage,C,X,r,centroid_sum,threshold,sizes,spreads,heights)
         if linkage == "nj"
-            return nj_groups(C,R,r,threshold,sizes,heights)
+            return nj_groups(X,r,centroid_sum,threshold,sizes,spreads,heights)
         end
         update = linkage == "ward" ? ward_cost_update : average_cost_update
         groups,merges = greedy_merge_groups(C,threshold,sizes;update=update)
         return groups,merges,zeros(length(groups))
     end
-
 end

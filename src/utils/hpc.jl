@@ -119,7 +119,7 @@ module HPC
         iteration_args: values computed once per iteration, before its partitions are grouped
             threshold:    grouping threshold for this iteration (nothing if computed within a single partition)
             global_sums:  neighbor joining only (otherwise nothing); sums over every object of the iteration:
-                          r, centroid_sum, sq_norm_sum, residual_spread_sum
+                          r, centroid_sum
     =#
     function write_stratification_parameters(parameters_path,output_dir,invariant_args,iteration_args)
         parameters = Dict(

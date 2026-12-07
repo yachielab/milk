@@ -5,7 +5,7 @@ module Recursion
     using ..PairwiseComparisons: determine_percentile_threshold
     using ..GroupAggregation: group_aggregation
     using ..GroupStratification: partitioned_group_stratification,stratification_process_direct_execution
-    using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,load_milk_cache,binary_path,group_meta_path
+    using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,load_milk_cache,binary_path
     using ..Partitioning: partition_input_file
 
     export recursive_processing_framework,
@@ -13,36 +13,24 @@ module Recursion
 
     """
     Sums over every object of one iteration (neighbor joining), streamed from its binaries:
-        r                   = number of objects
-        centroid_sum        = sum of object centroids
-        sq_norm_sum         = sum of squared centroid norms
-        residual_spread_sum = sum of (spread - height)
+        r            = number of objects
+        centroid_sum = sum of object centroids
     """
     function compute_global_sums(ids_path)
         r = countlines(ids_path)
         d = div(filesize(binary_path(ids_path)),4*r) # number of Float32 per row
         centroid_sum = zeros(Float64,d)
-        sq_norm_sum = 0.0
         vec = Vector{Float32}(undef,d)
         bin_io = open(binary_path(ids_path))
         for _ in 1:r
             read!(bin_io,vec)
             centroid_sum .+= vec
-            sq_norm_sum += sum(abs2,vec)
         end
         close(bin_io)
 
-        residual_spread_sum = 0.0
-        for line in eachline(group_meta_path(ids_path))
-            fields = split(line,'\t') # id, size, spread, radius, stage, n_cached, height
-            residual_spread_sum += parse(Float64,fields[3]) - parse(Float64,fields[7])
-        end
-
         global_sums = Dict(
             "r" => r,
-            "centroid_sum" => centroid_sum,
-            "sq_norm_sum" => sq_norm_sum,
-            "residual_spread_sum" => residual_spread_sum
+            "centroid_sum" => centroid_sum
         )
         return global_sums
     end

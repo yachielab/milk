@@ -168,7 +168,7 @@ module PairwiseComparisons
         else
             cache_dict = nothing
         end
-        D,ids,_ = compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict)
+        D,ids,_ = linkage == "nj" ? (nothing,sort!(collect(keys(data_dict))),0) : compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict) # nj: centroids only
         sizes = [info_dict.size[id] for id in ids]
         if centroid_linkage
             X = [Float64.(data_dict[id]) for id in ids]

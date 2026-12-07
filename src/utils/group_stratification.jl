@@ -86,7 +86,7 @@ module GroupStratification
 
         start_time = time()
 
-        D,ids,n_comparisons = compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=(cache_size >= 1 ? cache_dict : nothing))
+        D,ids,n_comparisons = linkage == "nj" ? (nothing,sort!(collect(keys(data_dict))),0) : compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=(cache_size >= 1 ? cache_dict : nothing)) # nj: centroids only
         optimized_dict,optimized_groups,distances_dict,specificity_dict,optimized_spread_dict,optimized_height_dict,merges_dict,threshold = group_objects(
             linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,nothing,perc,nothing,size_weighted)
         direct_groupsize_dict = Dict( id => length(group) for (id,group) in optimized_groups )
@@ -233,7 +233,7 @@ module GroupStratification
             touch(joinpath(output_dir,"$(label).flag"))
             return info
         else
-            D,ids,x = compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict)
+            D,ids,x = linkage == "nj" ? (nothing,sort!(collect(keys(data_dict))),0) : compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict) # nj: centroids only
             n_comparisons += x
             optimized_dict,optimized_groups,distances_dict,specificity_dict,optimized_spread_dict,optimized_height_dict,merges_dict,threshold = group_objects(
                 linkage,data_dict,groupsize_dict,spread_dict,height_dict,D,ids,threshold,perc,global_sums,size_weighted)
@@ -302,8 +302,8 @@ module GroupStratification
         sizes = [groupsize_dict[id] for id in ids]
         spreads = [spread_dict[id] for id in ids]
         heights = [height_dict[id] for id in ids]
-        C,R,r,threshold = centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,threshold,p,global_sums)
-        groups,merges,group_heights = centroid_linkage_groups(linkage,C,R,r,threshold,sizes,heights)
+        C,r,centroid_sum,threshold = centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,threshold,p,global_sums)
+        groups,merges,group_heights = centroid_linkage_groups(linkage,C,X,r,centroid_sum,threshold,sizes,spreads,heights)
 
         representative_dict = Dict{String,Vector{Float32}}()
         groups_dict = Dict{String,Vector{String}}()

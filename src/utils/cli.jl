@@ -52,7 +52,7 @@ module CLI
             "--linkage"
                 arg_type = String
                 default = "ward"
-                help = "Grouping linkage. Permissible values: {'medoid','ward','average','nj'}. 'ward', 'average' (UPGMA) and 'nj' (sequential unweighted neighbor joining) require '--metric euclidean', ignore '--cache-size', and work on squared Euclidean distance; 'ward' and 'average' thresholds are reported as its square root, 'nj' thresholds are on the NJ criterion Q."
+                help = "Grouping linkage. Permissible values: {'medoid','ward','average','nj'}. 'ward', 'average' (UPGMA) and 'nj' (sequential unweighted neighbor joining) require '--metric euclidean', ignore '--cache-size', and work on squared Euclidean distance; 'ward' and 'average' thresholds are reported as its square root, 'nj' thresholds are on the NJ criterion Q minus a term shared by all pairs (same join order, no drift as partitions merge)."
             "--size-weighted"
                 action = :store_true
                 help = "[medoid linkage only] Weight group distances by sqrt(2*n_i*n_j/(n_i+n_j)), the square root of Ward's size factor. Pair with '--cache-size' >= 24 for best results."
