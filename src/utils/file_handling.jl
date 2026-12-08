@@ -225,11 +225,15 @@ module FileHandling
         if metric == "euclidean"
             return vec
         end
+        x = Float64.(vec)
         if metric == "correlation"
-            vec = vec .- sum(vec)/length(vec)
+            x .-= sum(x)/length(x)
         end
-        len = sqrt(sum(abs2,vec))
-        return len > 0 ? vec ./ (len*sqrt(2f0)) : nothing
+        len = sqrt(sum(abs2,x))
+        if len <= sqrt(length(x))*eps(Float32)*maximum(abs,vec) # zero, or constant up to Float32 rounding
+            return nothing
+        end
+        return Float32.(x ./ (len*sqrt(2)))
     end
 
     function convert_input_csv_to_binaries(csv_path,ids_path,metric)

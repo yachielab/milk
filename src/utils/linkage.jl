@@ -188,7 +188,7 @@ module Linkage
             sq_norms[i] = sum(abs2,view(X_centered,:,i))
             norms[i] = sqrt(sq_norms[i])
             filter!(k -> k != i && k != j,active)
-            insert!(active,searchsortedfirst(norms[active],norms[i],rev=true),i)
+            insert!(active,searchsortedfirst(active,i;by=k -> norms[k],rev=true),i)
         end
 
         if r <= 2
