@@ -5,7 +5,7 @@ module Recursion
     using ..PairwiseComparisons: determine_percentile_threshold
     using ..GroupAggregation: group_aggregation
     using ..GroupStratification: partitioned_group_stratification,stratification_process_direct_execution
-    using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,load_milk_cache,binary_path
+    using ..FileHandling: batch_partitioned_files,clean_directory,load_milk_binaries,binary_path
     using ..Partitioning: partition_input_file
 
     export recursive_processing_framework,
@@ -101,7 +101,6 @@ module Recursion
         groupsize_dict = info_dict.size
         n = length(data_dict)
 
-        cache_dict = invariant_args["cache-size"] >= 1 ? load_milk_cache(representatives_path,data_dict,groupsize_dict) : nothing
         spread_dict = info_dict.spread
         height_dict = info_dict.height
         i = iteration
@@ -110,12 +109,11 @@ module Recursion
             @info "Iteration: $i ($n objects)"
             flush(stdout)
             n_previous = n
-            data_dict,groupsize_dict,cache_dict,spread_dict,height_dict = stratification_process_direct_execution(
+            data_dict,groupsize_dict,spread_dict,height_dict = stratification_process_direct_execution(
                 data_dict=data_dict,
                 groupsize_dict=groupsize_dict,
                 spread_dict=spread_dict,
                 height_dict=height_dict,
-                cache_dict=cache_dict,
                 label=full_label,
                 invariant_args=invariant_args
             )

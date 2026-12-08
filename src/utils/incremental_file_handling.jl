@@ -2,8 +2,7 @@ module IncrementalFileHandling
 
     using Logging
 
-    using ..FileHandling: open_file_read,open_milk_files,close_milk_files,mv_milk_files,
-                          load_milk_binaries,load_groups_as_dictionary,group_meta_path,metadata_path
+    using ..FileHandling: open_file_read,open_milk_files,close_milk_files,mv_milk_files,group_meta_path,normalize_row
 
     export prepare_incremental_milk_input
 
@@ -11,7 +10,7 @@ module IncrementalFileHandling
         return "$(base_path).stage_$(lpad(stage,8,'0')).ids"
     end
 
-    function prepare_incremental_milk_input(csv_path,incremental_path,label)
+    function prepare_incremental_milk_input(csv_path,incremental_path,label,metric)
         milk_input_dir = joinpath(dirname(csv_path),"$(label).input")
         file_label = replace(basename(csv_path),r"\.csv(\.gz)?$" => "")
         mkpath(milk_input_dir)
@@ -19,14 +18,13 @@ module IncrementalFileHandling
         base_path = joinpath(milk_input_dir,"$(file_label)")
         stages_path = joinpath(milk_input_dir,"$(file_label).stages.tsv")
         source_path = joinpath(milk_input_dir,"$(file_label).source")
-        source = "$(filesize(csv_path)),$(mtime(csv_path)),$(filesize(incremental_path)),$(mtime(incremental_path))"
-
+        source = "$(filesize(csv_path)),$(mtime(csv_path)),$(filesize(incremental_path)),$(mtime(incremental_path)),$(metric)"
         n_columns = 0
         if isfile(stages_path)
             first_stage_ids_path = String(split(readline(stages_path),'\t')[2])
             n_columns = length(split(readline(group_meta_path(first_stage_ids_path)),'\t'))
         end
-        if isfile(source_path) && read(source_path,String) == source && n_columns == 7
+        if isfile(source_path) && read(source_path,String) == source && n_columns == 5
             @info "Using existing stage-stratified MILK binaries: $(stages_path)"
             return stages_path
         end
@@ -36,7 +34,7 @@ module IncrementalFileHandling
         @info "\tStages: $(incremental_path)"
         tmp_base_path = joinpath(milk_input_dir,"$(file_label).tmp_$(getpid())")
         stage_dict = read_incremental_ids_as_dictionary(incremental_path)
-        stage_counts = convert_input_csv_to_stage_binaries(csv_path,tmp_base_path,stage_dict)
+        stage_counts = convert_input_csv_to_stage_binaries(csv_path,tmp_base_path,stage_dict,metric)
         open(stages_path,"w") do io
             for stage in sort(collect(keys(stage_counts)))
                 stage_ids = incremental_ids_path(base_path,stage)
@@ -89,13 +87,14 @@ module IncrementalFileHandling
         return stage_dict
     end
 
-    function convert_input_csv_to_stage_binaries(csv_path,base_path,stage_dict)
+    function convert_input_csv_to_stage_binaries(csv_path,base_path,stage_dict,metric)
         """ one set of binaries per stage: <base_path>.stage_XXXXXXXX.ids/.bin/.group.tsv; returns stage => number of rows """
         files = Dict{Int,Any}()
         stage_counts = Dict{Int,Int}()
         n_rows = 0
         n_rows_without_stage = 0
         n_missing_values = 0
+        n_not_normalized = 0
         open_file_read(csv_path,gzip=endswith(csv_path,".gz")) do instream
             for line in eachline(instream)
                 n_rows += 1
@@ -109,6 +108,11 @@ module IncrementalFileHandling
                     n_missing_values += 1
                     continue
                 end
+                vec = normalize_row(vec,metric)
+                if isnothing(vec)
+                    n_not_normalized += 1
+                    continue
+                end
                 stage = stage_dict[entry[1]]
                 if !haskey(files,stage)
                     files[stage] = open_milk_files(incremental_ids_path(base_path,stage),"w")
@@ -116,7 +120,7 @@ module IncrementalFileHandling
                 end
                 println(files[stage].ids,entry[1])
                 write(files[stage].bin,vec)
-                println(files[stage].group,join([entry[1],1,0.0,0.0,stage,0,0.0],"\t")) # id, size, spread, radius, stage, n_cached, height
+                println(files[stage].group,join([entry[1],1,0.0,stage,0.0],"\t")) # id, size, spread, stage, height
                 stage_counts[stage] += 1
             end
         end
@@ -136,6 +140,9 @@ module IncrementalFileHandling
         end
         if n_missing_values > 0
             @warn "Dropped $(n_missing_values) rows with missing values from $(csv_path)"
+        end
+        if n_not_normalized > 0
+            @warn "Dropped $(n_not_normalized) rows that cannot be normalized for $(metric) distance (all zero, or constant for correlation) from $(csv_path)"
         end
         return stage_counts
     end

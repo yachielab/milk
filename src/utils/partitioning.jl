@@ -5,24 +5,15 @@ module Partitioning
     using Logging
     using StatsBase
     using Distributed
-    using Statistics
     using Distances
-    using LinearAlgebra
 
-    using ..FileHandling: binary_path,group_meta_path,cache_meta_path,cache_binary_path,rm_milk_files,count_rows,
-                          open_file_limit,read_binary_rows,open_milk_files,close_milk_files
+    using ..FileHandling: binary_path,group_meta_path,rm_milk_files,open_file_limit,read_binary_rows,open_milk_files,close_milk_files
 
-    export partition_input_file,generalized_kmeans
+    export partition_input_file,kmeans
 
-    # k-means distances: squared Euclidean gives the same nearest centroid as Euclidean and is cheaper
-    const METRIC = Dict(
-        "euclidean"   => SqEuclidean(),
-        "hamming"     => SqEuclidean(),
-        "jaccard"     => SqEuclidean(),
-        "manhattan"   => Cityblock(),
-        "cosine"      => CosineDist(),
-        "correlation" => CorrDist()
-    )
+    # all objects are Euclidean (cosine and correlation inputs are normalized at conversion); squared Euclidean gives the same
+    # nearest centroid as Euclidean and is cheaper
+    const SQ_EUCLIDEAN = SqEuclidean()
 
     mutable struct Node
         centroid::Vector{Float32}
@@ -38,7 +29,7 @@ module Partitioning
         return joinpath(partition_dir,"$(label).partition_$(lpad(p,8,'0')).ids")
     end
 
-    function sample_objects(ids_path,n_input_objects,n_input_rows,partition_size,rng;
+    function sample_objects(ids_path,n_input_objects,partition_size,rng;
                             sample_bytes_cutoff=1<<30,per_centroid_coverage,
                             min_sample_size=200000,min_chunk_size=25000)
 
@@ -49,7 +40,7 @@ module Partitioning
             n_input_objects,
             div(sample_bytes_cutoff,4*m), # memory-bound to 1GB of Float32 values
             max(
-                per_centroid_coverage*cld(n_input_rows,partition_size), # 100 objects per centroid (partition)
+                per_centroid_coverage*cld(n_input_objects,partition_size), # 100 objects per centroid (partition)
                 min_sample_size 
             )
         )
@@ -61,57 +52,29 @@ module Partitioning
         return reduce(hcat,X_chunks) # m x sample_size, column-major
     end
 
-    # ---------------------------------------------------------------- k-means
-
-    # sample rows for cosine/correlation: center (correlation) and unit-normalize
-    function normalize_embeddings!(X,metric)
-        if !(metric in ("cosine","correlation"))
-            return X
-        end
-        @inbounds @views for j in axes(X,2)
-            vec = X[:,j]
-            if metric == "correlation"
-                vec .-= mean(vec)
-            end
-            norm_val = norm(vec)
-            if norm_val > 0
-                vec ./= norm_val
-            end
-        end
-        return X
-    end
-
-    # NaN/Inf (e.g. a zero vector under cosine) -> Inf32; tiny negatives from rounding -> 0
-    function _clean_cost(x)
-        return isfinite(x) ? max(x,0) : Inf32
-    end
-
-    # k-means++ if distance_function == squared Euclidean
-    function _centroid_initialization(X,k,distance_function,rng)
+    function _centroid_initialization(X,k,rng) # k-means++ initialization
         m,n = size(X)
         C = Matrix{Float32}(undef,m,k)
 
         C[:,1] = X[:,rand(rng,1:n)]
-        costs = _clean_cost.(colwise(distance_function,X,C[:,1]))
+        costs = max.(colwise(SQ_EUCLIDEAN,X,C[:,1]),0) # tiny negatives from rounding -> 0
 
         for j in 2:k
-            sampling_costs = ifelse.(isfinite.(costs),costs,0)
-            cumulative_costs = cumsum(sampling_costs)
+            cumulative_costs = cumsum(costs)
             total_cost = cumulative_costs[end]
-            if isfinite(total_cost) && total_cost > 0
+            if total_cost > 0
                 i = searchsortedfirst(cumulative_costs,(1-rand(rng))*total_cost)
             else
-                # every object sits on a centroid (or invalid costs): sample uniformly
-                i = rand(rng,1:n)
+                i = rand(rng,1:n) # every object sits on a centroid: sample uniformly
             end
             C[:,j] = X[:,i]
-            costs .= min.(costs,_clean_cost.(colwise(distance_function,X,C[:,j])))
+            costs .= min.(costs,max.(colwise(SQ_EUCLIDEAN,X,C[:,j]),0))
         end
         return C
     end
 
-    function _assignment_update!(assignments,C,X,distance_function)
-        D = pairwise(distance_function,C,X;dims=2) # k x n
+    function _assignment_update!(assignments,C,X)
+        D = pairwise(SQ_EUCLIDEAN,C,X;dims=2) # k x n
         converged = true
         @inbounds for i in axes(X,2)
             j = argmin(view(D,:,i))
@@ -142,11 +105,11 @@ module Partitioning
         end
     end
 
-    function generalized_kmeans(X,k,distance_function,rng;max_iter=20)
-        C = _centroid_initialization(X,k,distance_function,rng)
+    function kmeans(X,k,rng;max_iter=20)
+        C = _centroid_initialization(X,k,rng)
         assignments = zeros(Int,size(X,2))
         for iter in 1:max_iter
-            converged = _assignment_update!(assignments,C,X,distance_function)
+            converged = _assignment_update!(assignments,C,X)
             if iter == max_iter || converged
                 break
             end
@@ -163,7 +126,7 @@ module Partitioning
         )
     end
 
-    function build_initial_tree(X,n_input_rows,partition_size,max_leaves,distance_function,rng;oversized_tolerance)
+    function build_initial_tree(X,n_input_objects,partition_size,max_leaves,rng;oversized_tolerance)
         sample_size = size(X,2)
 
         root = Node(Float32[],zeros(Float32,size(X,1),0),Int[]) # centroid, X_children, children
@@ -173,13 +136,13 @@ module Partitioning
         while !isempty(queue)
             node_id,indices = popfirst!(queue)
             node = nodes[node_id]
-            estimated_size = length(indices)*n_input_rows/sample_size
+            estimated_size = length(indices)*n_input_objects/sample_size
             k = _get_branching_factor(estimated_size,partition_size,length(indices))
             if estimated_size <= oversized_tolerance*partition_size || n_leaves - 1 + k > max_leaves || k < 2
                 continue
             end
 
-            C,assignments = generalized_kmeans(X[:,indices],k,distance_function,rng)
+            C,assignments = kmeans(X[:,indices],k,rng)
             viable_assignments = sort(unique(assignments))
             if length(viable_assignments) < 2
                 continue # no separation (e.g. duplicates)
@@ -198,7 +161,7 @@ module Partitioning
         return nodes
     end
 
-    function get_leaf_neighbors(nodes,distance_function;n_neighbors=10)
+    function get_leaf_neighbors(nodes;n_neighbors=10)
         ids = findall(_is_leaf,nodes)
         n_leaves = length(ids)
         m = size(nodes[1].X_children,1) # dimensionality
@@ -214,7 +177,7 @@ module Partitioning
         k = min(n_neighbors,n_leaves-1)
         neighbors_dict = Dict{Int,Vector{Int}}()
         for block in Iterators.partition(1:n_leaves,1024)
-            D = pairwise(distance_function,X_leaves,X_leaves[:,block],dims=2)
+            D = pairwise(SQ_EUCLIDEAN,X_leaves,X_leaves[:,block],dims=2)
             for (b,j) in enumerate(block)
                 D[j,b] = -Inf # in event of ties, force self to be first
                 neighbors_dict[j] = partialsortperm(view(D,:,b),1:k+1)
@@ -237,7 +200,7 @@ module Partitioning
     end
 
 
-    function greedy_hierarchical_mapping(X,nodes,distance_function)
+    function greedy_hierarchical_mapping(X,nodes)
         n = size(X,2)
         assignments = zeros(Int,n) # leaf node id per object
         objects_at = Dict(1 => collect(1:n)) # node id -> objects currently there
@@ -251,7 +214,7 @@ module Partitioning
                 assignments[objects] .= node_id
                 continue
             end
-            D = pairwise(distance_function,node.X_children,X[:,objects],dims=2)
+            D = pairwise(SQ_EUCLIDEAN,node.X_children,X[:,objects],dims=2)
             for (k,i) in enumerate(objects)
                 child_id = node.children[argmin(view(D,:,k))]
                 push!(get!(objects_at,child_id,Int[]),i)
@@ -261,12 +224,12 @@ module Partitioning
     end
 
     # greedy leaf, then the nearest among that leaf's neighbouring leaves
-    function mapping(X,nodes,X_leaves,leaf_positions,neighbors_dict,distance_function)
-        node_ids = greedy_hierarchical_mapping(X,nodes,distance_function)
+    function mapping(X,nodes,X_leaves,leaf_positions,neighbors_dict)
+        node_ids = greedy_hierarchical_mapping(X,nodes)
         assignments = [leaf_positions[id] for id in node_ids]
         for (j,objects) in _group_by(1:size(X,2),assignments)
             candidates = neighbors_dict[j]
-            D = pairwise(distance_function,X_leaves[:,candidates],X[:,objects],dims=2)
+            D = pairwise(SQ_EUCLIDEAN,X_leaves[:,candidates],X[:,objects],dims=2)
             for (k,i) in enumerate(objects)
                 assignments[i] = candidates[argmin(view(D,:,k))]
             end
@@ -274,35 +237,26 @@ module Partitioning
         return assignments
     end
 
-    # objects (columns of the batch) appended to one set of MILK files, with their cached cells
-    function _write_objects(files,objects,ids,X,groups,cached_metadata,cached_binaries,cache_flag)
+    # objects (columns of the batch) appended to one set of MILK files
+    function _write_objects(files,objects,ids,X,groups)
         print(files.ids,join(ids[objects],'\n'),'\n')
         write(files.bin,X[:,objects])
         print(files.group,join(groups[objects],'\n'),'\n')
-        if cache_flag
-            for j in objects
-                for line in cached_metadata[j]
-                    println(files.cache_meta,line)
-                end
-                write(files.cache_bin,cached_binaries[j])
-            end
-        end
     end
 
     function write_partitions(ids_path,n_input_objects,m,partition_pathlist,threshold_pathlist,threshold_index_map,
-                              nodes,X_leaves,leaf_positions,neighbors_dict,distance_function;chunk_cutoff_bytes=1<<26)
+                              nodes,X_leaves,leaf_positions,neighbors_dict;chunk_cutoff_bytes=1<<26)
         n_partitions = length(partition_pathlist)
         partition_sizes = zeros(Int,n_partitions)
-        cache_flag = isfile(cache_meta_path(ids_path))
 
-        inputs = open_milk_files(ids_path,"r";cache=cache_flag)
-        partitioned_inputs = [open_milk_files(path,"w";cache=cache_flag) for path in partition_pathlist]
-        threshold_inputs = [open_milk_files(path,"w";cache=cache_flag) for path in threshold_pathlist]
+        inputs = open_milk_files(ids_path,"r")
+        partitioned_inputs = [open_milk_files(path,"w") for path in partition_pathlist]
+        threshold_inputs = [open_milk_files(path,"w") for path in threshold_pathlist]
 
         chunk_size = max(256,div(chunk_cutoff_bytes,4*m)) # one chunk per worker per batch
         batch_size = chunk_size*nworkers()
         pool = CachingPool(workers()) # sends the tree to each worker once
-        route_chunk = X_chunk -> mapping(X_chunk,nodes,X_leaves,leaf_positions,neighbors_dict,distance_function)
+        route_chunk = X_chunk -> mapping(X_chunk,nodes,X_leaves,leaf_positions,neighbors_dict)
 
         for batch in Iterators.partition(1:n_input_objects,batch_size)
             n_batch = length(batch)
@@ -315,30 +269,18 @@ module Partitioning
                 end
             end
 
-            n_object_rows = ones(Int,n_batch)
-            cached_metadata = Vector{Vector{String}}(undef,n_batch)
-            cached_binaries = Vector{Vector{Float32}}(undef,n_batch)
-            if cache_flag
-                for j in 1:n_batch
-                    n_object_rows[j] = parse(Int,split(groups[j],'\t')[6]) # id, size, spread, radius, stage, n_cached, height
-                    cached_metadata[j] = [readline(inputs.cache_meta) for _ in 1:n_object_rows[j]]
-                    cached_binaries[j] = read!(inputs.cache_bin,Vector{Float32}(undef,m*n_object_rows[j]))
-                end
-            end
-
-            # batch routing: one chunk of columns per worker. Raw vectors are routed: cosine and correlation
-            # distances ignore scale, so only the sample used to build the tree needed normalizing
+            # batch routing: one chunk of columns per worker
             chunks = collect(Iterators.partition(1:n_batch,chunk_size))
             assignments = reduce(vcat,pmap(route_chunk,pool,[X[:,chunk] for chunk in chunks]))
 
             for (p,objects) in _group_by(1:n_batch,assignments)
-                _write_objects(partitioned_inputs[p],objects,ids,X,groups,cached_metadata,cached_binaries,cache_flag)
-                partition_sizes[p] += sum(n_object_rows[objects])
+                _write_objects(partitioned_inputs[p],objects,ids,X,groups)
+                partition_sizes[p] += length(objects)
             end
 
             threshold_assignments = [get(threshold_index_map,index,0) for index in batch]
             for (t,objects) in _group_by(findall(>(0),threshold_assignments),threshold_assignments)
-                _write_objects(threshold_inputs[t],objects,ids,X,groups,cached_metadata,cached_binaries,cache_flag)
+                _write_objects(threshold_inputs[t],objects,ids,X,groups)
             end
         end
 
@@ -354,18 +296,14 @@ module Partitioning
                              min_shrinkage_factor=0.95,threshold_dir=nothing)
         start_time = time()
         partition_size = invariant_args["partition-size"]
-        metric = invariant_args["metric"]
-        distance_function = METRIC[metric]
-
         n_input_objects = countlines(ids_path)
-        n_input_rows = count_rows(ids_path) # includes cached objects (equal to n_input_objects if no cache)
-        files_per_partition = isfile(cache_meta_path(ids_path)) ? 5 : 3
+        files_per_partition = 3 # .ids, .bin, .group.tsv
 
         threshold_pathlist = String[]
         threshold_index_map = Dict{Int,Int}() # input object index -> threshold file
         if !isnothing(threshold_dir) # top-level run only
-            n_threshold_files = min(invariant_args["batch-size"],cld(n_input_rows,partition_size))
-            n_threshold_objects = min(n_input_objects,round(Int,n_threshold_files*partition_size*n_input_objects/n_input_rows))
+            n_threshold_files = min(invariant_args["batch-size"],cld(n_input_objects,partition_size))
+            n_threshold_objects = min(n_input_objects,n_threshold_files*partition_size)
             for (k,index) in enumerate(sample(rng,1:n_input_objects,n_threshold_objects;replace=false))
                 threshold_index_map[index] = mod1(k,n_threshold_files)
             end
@@ -374,9 +312,8 @@ module Partitioning
             end
         end
 
-        X_sample = sample_objects(ids_path,n_input_objects,n_input_rows,partition_size,rng;per_centroid_coverage=per_centroid_coverage)
+        X_sample = sample_objects(ids_path,n_input_objects,partition_size,rng;per_centroid_coverage=per_centroid_coverage)
         m = size(X_sample,1)
-        normalize_embeddings!(X_sample,metric)
 
         max_leaves = max(
             2,
@@ -385,9 +322,8 @@ module Partitioning
                 div(open_file_limit()-(files_per_partition*length(threshold_pathlist)+n_reserved_files),files_per_partition)
             )
         )
-        nodes = build_initial_tree(X_sample,n_input_rows,partition_size,max_leaves,distance_function,
-                                   rng;oversized_tolerance=oversized_tolerance)
-        X_leaves,leaf_positions,neighbors_dict = get_leaf_neighbors(nodes,distance_function)
+        nodes = build_initial_tree(X_sample,n_input_objects,partition_size,max_leaves,rng;oversized_tolerance=oversized_tolerance)
+        X_leaves,leaf_positions,neighbors_dict = get_leaf_neighbors(nodes)
         tree_time = round(time()-start_time,digits=1)
 
         n_partitions = size(X_leaves,2)
@@ -397,10 +333,10 @@ module Partitioning
             push!(partition_pathlist,_partition_path(partition_dir,label,partition_counter[]))
         end
         partition_sizes = write_partitions(ids_path,n_input_objects,m,partition_pathlist,threshold_pathlist,threshold_index_map,
-                                           nodes,X_leaves,leaf_positions,neighbors_dict,distance_function)
+                                           nodes,X_leaves,leaf_positions,neighbors_dict)
         write_time = round(time()-start_time-tree_time,digits=1)
 
-        @info "\t\t$(basename(ids_path)): $(n_input_rows) rows -> $(count(>(0),partition_sizes)) partitions (largest $(maximum(partition_sizes))); tree $(tree_time)s, write $(write_time)s"
+        @info "\t\t$(basename(ids_path)): $(n_input_objects) rows -> $(count(>(0),partition_sizes)) partitions (largest $(maximum(partition_sizes))); tree $(tree_time)s, write $(write_time)s"
         flush(stdout)
 
         for (partition_path,partition_rows) in zip(partition_pathlist,partition_sizes)
@@ -408,11 +344,11 @@ module Partitioning
                 rm_milk_files(partition_path) # empty leaf
             elseif partition_rows <= oversized_tolerance*partition_size
                 continue
-            elseif partition_rows <= min_shrinkage_factor*n_input_rows
+            elseif partition_rows <= min_shrinkage_factor*n_input_objects
                 partition_file!(partition_counter,partition_path,partition_dir,label,invariant_args,rng)
                 rm_milk_files(partition_path)
             else
-                @warn "Could not split $(basename(ids_path)): a partition kept $(partition_rows) of $(n_input_rows) rows; keeping it as one oversized partition"
+                @warn "Could not split $(basename(ids_path)): a partition kept $(partition_rows) of $(n_input_objects) rows; keeping it as one oversized partition"
             end
         end
     end
@@ -428,17 +364,13 @@ module Partitioning
         threshold_pathlist = sort(glob("*.threshold.ids",sample_dir))
 
         # progress floor: a random subset of the final partitions (hard links survive batching); the threshold is raised
-        # to the mean of the sampled partitions' closest pairs, so at least one pair merges every iteration
+        # to the smallest of the sampled partitions' closest pairs if needed, so at least one pair merges every iteration
         partition_paths = sort(glob("*.ids",partition_dir))
         for path in sample(rng,partition_paths,min(invariant_args["batch-size"],length(partition_paths));replace=false)
             floor_path = joinpath(sample_dir,replace(basename(path),r"\.ids$" => ".floor.ids"))
             hardlink(path,floor_path)
             hardlink(binary_path(path),binary_path(floor_path))
             hardlink(group_meta_path(path),group_meta_path(floor_path))
-            if isfile(cache_meta_path(path))
-                hardlink(cache_meta_path(path),cache_meta_path(floor_path))
-                hardlink(cache_binary_path(path),cache_binary_path(floor_path))
-            end
         end
         floor_pathlist = sort(glob("*.floor.ids",sample_dir))
         return partition_dir,threshold_pathlist,floor_pathlist

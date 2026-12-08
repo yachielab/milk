@@ -20,12 +20,6 @@ module HierarchicalReconstruction
         return isempty(group_dict["distances"]) ? "" : string(round(mean(group_dict["distances"]); sigdigits=4))
     end
 
-    @inline function get_specificity(group_dict)
-        """ group specificity of members with respect to representative
-        """
-        return isempty(group_dict["specificity"]) ? "" : string(round(mean(group_dict["specificity"]); sigdigits=4))
-    end
-
     @inline function get_merge_cost(group_dict)
         """ cost of the group's last merge (the group itself), on the threshold's scale; empty without merges
         """
@@ -46,7 +40,7 @@ module HierarchicalReconstruction
 
     """
     Edges from a level-i group to its members (edges: source, target, branch_length)
-        without merges (medoid, or a group of one): one edge per member, no branch length
+        without merges (a group of one): one edge per member, no branch length
         with merges (ward, average, nj): rows (child_a, child_b, cost, branch_a, branch_b) in order; children 1..m are the
         group's members, m+k is its k-th merge. Every merge but the last is an intermediate vertex (representative_id.k,
         intermediate = true); the last merge is the group itself. Branch lengths are empty for ward/average (null)
@@ -72,7 +66,7 @@ module HierarchicalReconstruction
                 parent_id = "I$(id)"
                 id += 1
                 size_dict[parent_id] = size_dict[node_ids[child_a]] + size_dict[node_ids[child_b]]
-                fields = [parent_id,"$(representative_id).$(k)",2,size_dict[parent_id],i,threshold,"","","",cost,true]
+                fields = [parent_id,"$(representative_id).$(k)",2,size_dict[parent_id],i,threshold,"","",cost,true]
                 println(vertices_io,join(fields,","))
             end
             push!(node_ids,parent_id)
@@ -102,13 +96,13 @@ module HierarchicalReconstruction
         id = 1
         open_file_write(vertices_path, gzip=true) do vertices_io
             open_file_write(edges_path, gzip=true) do edges_io
-                println(vertices_io,"node_id,representative_id,direct_group_size,total_group_size,iteration,threshold,spread,specificity,resolution,merge_cost,intermediate")
+                println(vertices_io,"node_id,representative_id,direct_group_size,total_group_size,iteration,threshold,spread,resolution,merge_cost,intermediate")
                 println(edges_io,"source,target,branch_length")
 
                 for (k,groups_path) in enumerate(pathlist)
                     leaf_level = k == 1 # the first level's members are the leaves
                     i = extract_iteration(groups_path)+1
-                    threshold = split(readline(metadata_path(groups_path)),'\t')[4]
+                    threshold = split(readline(metadata_path(groups_path)),'\t')[3]
                     open_file_read(groups_path,gzip=true) do file
                         for line in eachline(file)
                             group_dict = JSON.parse(line)
@@ -119,7 +113,7 @@ module HierarchicalReconstruction
 
                             if leaf_level # instantiating leaves
                                 for sample_id in group_dict["group"]
-                                    println(vertices_io,"$(sample_id),$(sample_id),1,1,0,0,,,0,,false")
+                                    println(vertices_io,"$(sample_id),$(sample_id),1,1,0,0,,0,,false")
                                     size_dict[sample_id] = 1
                                 end
                             end
@@ -132,7 +126,6 @@ module HierarchicalReconstruction
                                 i,
                                 threshold,
                                 get_spread(group_dict),
-                                get_specificity(group_dict),
                                 length(group_dict["distances"]), # resolution
                                 get_merge_cost(group_dict),
                                 false # intermediate

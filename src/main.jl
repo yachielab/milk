@@ -23,9 +23,9 @@ function main()
         absolute_input_path = isabspath(args["input-path"]) ? args["input-path"] : joinpath(pwd(),args["input-path"])
         conversion_start = time()
         if isnothing(args["incremental-path"])
-            milk_input_path = prepare_milk_input(absolute_input_path,label)
+            milk_input_path = prepare_milk_input(absolute_input_path,label,args["metric"])
         else
-            milk_input_path = prepare_incremental_milk_input(absolute_input_path,args["incremental-path"],label)
+            milk_input_path = prepare_incremental_milk_input(absolute_input_path,args["incremental-path"],label,args["metric"])
         end
         conversion_time = round(time()-conversion_start,digits=2)
         if args["convert-input-only"]
@@ -152,7 +152,7 @@ function main()
 
             n = countlines(representatives_path)
             while n > args["sample-size"]
-                if count_rows(representatives_path) <= args["partition-size"]
+                if n <= args["partition-size"]
                     recursive_processing_direct_execution(
                         representatives_path=representatives_path,
                         iteration=i+1,
@@ -171,11 +171,6 @@ function main()
                 symlink(representatives_path,input_path)
                 symlink(binary_path(representatives_path),binary_path(input_path))
                 symlink(group_meta_path(representatives_path),group_meta_path(input_path))
-
-                if isfile(cache_meta_path(representatives_path))
-                    symlink(cache_meta_path(representatives_path),cache_meta_path(input_path))
-                    symlink(cache_binary_path(representatives_path),cache_binary_path(input_path))
-                end
 
                 representatives_path,groups_path = recursive_processing_framework(
                     input_path=input_path,

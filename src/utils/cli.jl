@@ -17,18 +17,14 @@ module CLI
                 arg_type = Int
                 default = 1
                 help = "Sample size threshold for the number of groups required to stop the recursive grouping process. Recursion stops when the number of (representative) objects is less than or equal to this value."
-            "--cache-size","-c"
-                arg_type = Int
-                default = 0
-                help = "Maximum number of cached cells per group in addition to its representative, used for averaged group distances. 0 disables caching."
             "--partition-size","-p"
                 arg_type = Int
                 default = 10000
-                help = "Target (approximate) rows per partition (including cached cells when caching). Similarity-aware partitioning built using hierarchical k-means."
+                help = "Target (approximate) rows per partition. Similarity-aware partitioning built using hierarchical k-means."
             "--metric","-m"
                 arg_type = String
                 default = "euclidean"
-                help = "Distance metric for pairwise comparisons. Permissible values: {'cosine','euclidean','manhattan','hamming','jaccard','correlation'}. Threshold bounds across partition merges are exact for true metrics (euclidean, manhattan, hamming, jaccard); cosine and correlation can exceed them slightly."
+                help = "Distance metric. Permissible values: {'euclidean','cosine','correlation'}. 'cosine' and 'correlation' rows are normalized at conversion (centered first for 'correlation') to length 1/sqrt(2), so squared Euclidean distance equals the cosine or correlation distance; rows that cannot be normalized (all zero, or constant for correlation) are dropped."
             "--label","-l"
                 arg_type = String
                 default = nothing
@@ -52,10 +48,7 @@ module CLI
             "--linkage"
                 arg_type = String
                 default = "ward"
-                help = "Grouping linkage. Permissible values: {'medoid','ward','average','nj'}. 'ward', 'average' (UPGMA) and 'nj' (sequential unweighted neighbor joining) require '--metric euclidean', ignore '--cache-size', and work on squared Euclidean distance; 'ward' and 'average' thresholds are reported as its square root, 'nj' thresholds are on the NJ criterion Q minus a term shared by all pairs (same join order, no drift as partitions merge)."
-            "--size-weighted"
-                action = :store_true
-                help = "[medoid linkage only] Weight group distances by sqrt(2*n_i*n_j/(n_i+n_j)), the square root of Ward's size factor. Pair with '--cache-size' >= 24 for best results."
+                help = "Grouping linkage. Permissible values: {'ward','average','nj'}. 'ward', 'average' (UPGMA) and 'nj' (sequential unweighted neighbor joining) work on squared Euclidean distance between centroids; 'ward' and 'average' thresholds are reported as its square root, 'nj' thresholds are on the NJ criterion Q minus a term shared by all pairs (same join order, no drift as partitions merge)."
             "--verbose"
                 action = :store_true
                 help = "Amount of information written to standard out/err."
@@ -78,7 +71,7 @@ module CLI
                 help = "Placement mode: place the input (query) objects onto the MILK tree in this directory ('--label' names it). The updated tree is written to '--output-dir'."
             "--keep-intermediate-files"
                 action = :store_true
-                help = "Keep per-iteration binaries (.ids/.bin/.group.tsv, caches)."
+                help = "Keep per-iteration binaries (.ids/.bin/.group.tsv)."
             "--output-dir","-o"
                 arg_type = String
                 default = "./milk.out"
@@ -133,7 +126,6 @@ module CLI
         invariant_args = Dict(
             "batch-size"       => args["batch-size"],
             "sample-size"      => args["sample-size"],
-            "cache-size"       => args["cache-size"],
             "partition-size"   => args["partition-size"],
             "percentile"       => args["percentile"],
             "metric"           => args["metric"],
@@ -149,8 +141,7 @@ module CLI
             "environment-path" => isnothing(args["environment-path"]) ? nothing : abspath(args["environment-path"]),
             "verbose"          => args["verbose"],
             "output-dir"       => abspath(args["output-dir"]),
-            "hpc-mode"         => args["hpc-mode"],
-            "size-weighted"    => args["size-weighted"]
+            "hpc-mode"         => args["hpc-mode"]
         )
         return invariant_args
     end
@@ -188,16 +179,12 @@ module CLI
                 error("Invalid '--stratification-parameters' specified ($(args["stratification-parameters"])).")
             end
         end
-        if !(args["linkage"] in ("medoid","ward","average","nj"))
+        if !(args["linkage"] in ("ward","average","nj"))
             error("Invalid '--linkage' specified ($(args["linkage"])).")
         end
 
-        centroid_linkage = args["linkage"] == "ward" || args["linkage"] == "average" || args["linkage"] == "nj"
-        if centroid_linkage && args["metric"] != "euclidean"
-            error("$(args["linkage"]) linkage requires '--metric euclidean' (got $(args["metric"])).")
-        end
-        if args["cache-size"] < 0
-            error("'--cache-size' must be >= 0 (got $(args["cache-size"])).")
+        if !(args["metric"] in ("euclidean","cosine","correlation"))
+            error("Invalid '--metric' specified ($(args["metric"])).")
         end
 
         if !isnothing(args["incremental-path"])
@@ -224,14 +211,6 @@ module CLI
             end
         end
 
-        if centroid_linkage && args["cache-size"] > 0
-            @warn "$(args["linkage"]) linkage does not use the cache; ignoring '--cache-size $(args["cache-size"])' and setting it to 0."
-            args["cache-size"] = 0
-        end
-        if centroid_linkage && args["size-weighted"]
-            @warn "$(args["linkage"]) linkage already weights by group size; ignoring '--size-weighted'."
-            args["size-weighted"] = false
-        end
     end
 
 

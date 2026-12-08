@@ -1,198 +1,194 @@
 module PairwiseComparisons
 
-    using Statistics
-    using Distances
+    using StatsBase
     using Distributed
 
-    using ..FileHandling: load_milk_binaries,load_milk_cache,cache_meta_path
-    using ..Linkage: upper_triangle_percentile,centroid_linkage_costs
+    using ..FileHandling: load_milk_binaries
 
-    export map_distance_function,
-           compute_pairwise_distance_matrix,
-           determine_percentile_threshold,
-           compute_euclidean_distance,
-           size_weighted_distance_matrix
+    export euclidean_distance,
+           squared_ward_cost,
+           cost_matrix,
+           nj_sums,
+           center_inputs,
+           compute_q_cost,
+           nj_nearest,
+           percentile_threshold,
+           determine_percentile_threshold
 
-    function compute_cosine_distance(vec_i,vec_j)
-        return cosine_dist(vec_i,vec_j)
+    function euclidean_distance(vec_i,vec_j)
+        return sqrt(sum(abs2,vec_i .- vec_j))
     end
 
-    function compute_euclidean_distance(vec_i,vec_j)
-        return euclidean(vec_i,vec_j)
-    end
-
-    function compute_manhattan_distance(vec_i,vec_j)
-        return cityblock(vec_i,vec_j)
-    end
-
-    function compute_hamming_distance(vec_i,vec_j)
-        return hamming(vec_i,vec_j)
-    end
-
-    function compute_jaccard_distance(vec_i,vec_j)
-        return jaccard(vec_i,vec_j)
-    end
-
-    function compute_correlation_distance(vec_i,vec_j)
-        return corr_dist(vec_i,vec_j)
-    end
-
-    function map_distance_function(metric)
-        if metric == "cosine"
-            distance_function = compute_cosine_distance
-        elseif metric == "euclidean"
-            distance_function = compute_euclidean_distance
-        elseif metric == "manhattan"
-            distance_function = compute_manhattan_distance
-        elseif metric == "hamming"
-            distance_function = compute_hamming_distance
-        elseif metric == "jaccard"
-            distance_function = compute_jaccard_distance
-        elseif metric == "correlation"
-            distance_function = compute_correlation_distance
-        else
-            throw("Specified metric ($metric) not supported!")
+    function squared_distance(M,i,j)
+        s = 0.0
+        @inbounds @simd for x in axes(M,1)
+            s += (M[x,i]-M[x,j])^2
         end
-        return distance_function
+        return s
     end
 
-    const PAIRWISE_METRIC = Dict(
-        compute_euclidean_distance => Euclidean(),
-        compute_cosine_distance => CosineDist(),
-        compute_manhattan_distance => Cityblock(),
-        compute_hamming_distance => Hamming(),
-        compute_jaccard_distance => Jaccard(),
-        compute_correlation_distance => CorrDist(),
-    )
-
-    function _distance_matrix(X,distance_function)
-        # columns of X are vectors
-        metric = get(PAIRWISE_METRIC,distance_function,nothing)
-        n = size(X,2)
-        D = isnothing(metric) ?
-            Float32[distance_function(view(X,:,i),view(X,:,j)) for i in 1:n, j in 1:n] :
-            pairwise(metric,X;dims=2)
-        return eltype(D) === Float32 ? D : Float32.(D)
+    """ Factor of 2 makes the cost equal d when merging two singletons
+    """
+    function squared_ward_cost(d,n_i,n_j)
+        return 2*(n_i*n_j)/(n_i+n_j)*d
     end
 
-    function _cached_distance_matrix(ids,cache_dict,distance_function)
-        """
-        Group-by-group distance matrix computed from each group's representative and its cached cells.
-
-        1. Compute all-vs-all distances over every group's representative and cached cells.
-        2. Collapse to group-by-group: entry (g,h) is the weighted average of the distances between
-        g's representative + cached cells and h's representative + cached cells. Each pair is weighted
-        by the fraction of g the first cell stands for times the fraction of h the second cell stands for.
-        A cell's fraction is its subgroup_size divided by its group's total size, so each group's
-        fractions sum to 1.
-
-        With cache_size = 0 each group contributes only its representative (fraction 1), so entry (g,h)
-        is the plain representative-to-representative distance.
-        """
-        vecs = Vector{Float32}[]
-        groups = Int[] # index (in ids) of the group each cell belongs to
-        weights = Float64[] # fraction of its group the cell stands for
-        for (g,id) in enumerate(ids)
-            cache = cache_dict[id]
-            group_size = sum(cache.subgroup_sizes)
-            for k in eachindex(cache.cell_ids)
-                push!(vecs,cache.vecs[k])
-                push!(groups,g)
-                push!(weights,cache.subgroup_sizes[k]/group_size)
-            end
-        end
-        n_cells = length(vecs)
-        n_groups = length(ids)
-    
-        D = _distance_matrix(stack(vecs),distance_function)
-
-        # each cell's weighted average distance to each group
-        cell2group_dist = zeros(Float64,n_cells,n_groups)
-        for b in 1:n_cells
-            cell2group_dist[:,groups[b]] .+= weights[b] .* view(D,:,b)
-        end
-
-        # each group's weighted average distance to each group
-        group_dist = zeros(Float64,n_groups,n_groups)
-        for a in 1:n_cells
-            group_dist[groups[a],:] .+= weights[a] .* view(cell2group_dist,a,:)
-        end
-    
-        # same average summed in two orders can differ in the last digit; average both halves so D[g,h] == D[h,g]
-        group_dist = (group_dist .+ transpose(group_dist)) ./ 2
-        return Float32.(group_dist),n_cells
-    end
-
-    function compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=nothing)
-        """
-        Distance matrix over data_dict's objects in sorted id order (ids returned with it). With cache_dict, distances are
-        averaged over each group's cached cells; without it, distances are between representatives.
-        """
-        ids = sort!(collect(keys(data_dict)))
-        n = length(ids)
-        if isnothing(cache_dict)
-            D = _distance_matrix(stack(data_dict[id] for id in ids),distance_function)
-            n_rows = n
-        else
-            D,n_rows = _cached_distance_matrix(ids,cache_dict,distance_function)
-        end
-        for i in 1:n
-            D[i,i] = 0
-        end
-        n_comparisons = div(n_rows*(n_rows-1),2)
-        return D,ids,n_comparisons
-    end
-
-    function size_weighted_distance_matrix(D,sizes)
-        n = size(D,1)
-        C = similar(D)
-        for j in 1:n
-            for i in 1:n
-                size_factor = sqrt((2*sizes[i]*sizes[j])/(sizes[i]+sizes[j]))
-                C[i,j] = D[i,j]*size_factor
+    """
+    Ward or average cost matrix from centroids X, sizes and spreads (spread = mean squared distance of a group's cells to its
+    centroid, 0 for a single cell); d = squared centroid distance
+        ward:    squared Ward merge cost = 2*n_i*n_j/(n_i+n_j)*d
+        average: mean squared distance over all cell pairs between groups i and j (UPGMA on d^2) = d + spread_i + spread_j
+    """
+    function cost_matrix(linkage,X,sizes,spreads)
+        M = stack(X)
+        n = size(M,2)
+        C = zeros(Float32,n,n)
+        for j in 2:n
+            for i in 1:j-1
+                d = squared_distance(M,i,j)
+                if isnan(d)
+                    error("NaN distance between objects $(i) and $(j)")
+                end
+                c = linkage == "ward" ? squared_ward_cost(d,sizes[i],sizes[j]) : d + spreads[i] + spreads[j]
+                C[i,j] = c
+                C[j,i] = c
             end
         end
         return C
     end
 
-    function determine_percentile_threshold_process(input_path,invariant_args,p,global_sums)
-        linkage = invariant_args["linkage"]
+    """
+    NJ criterion on squared Euclidean centroid distances, in centroids only (no distance matrix). With r = the iteration's
+    object count, mu = its mean centroid (each object counts once), a = spread - height and weight = 2/(r-2):
+        Q[i,j] = ||c_i - c_j||^2 + a_i + a_j - (R_i + R_j)/(r-2)        R_i = sum of NJ distances from i to every other object
+               = q[i,j] + (a term shared by all pairs)
+        q[i,j] = -2*<c_i - mu, c_j - mu> - weight*(||c_i - mu||^2 + ||c_j - mu||^2)
+    q picks the same pair as Q; MILK thresholds q, whose scale does not shift as a partition merges
+        X_centered: columns c - mu (see center_inputs); sq_norms: their squared norms
+    """
+    function compute_q_cost(X_centered,i,j,sq_norms,weight)
+        s = 0.0
+        @inbounds @simd for x in axes(X_centered,1)
+            s += X_centered[x,i]*X_centered[x,j]
+        end
+        return -2*s - weight*(sq_norms[i]+sq_norms[j])
+    end
+
+    """
+    r = object count and centroid_sum = sum of centroids of the whole iteration (global_sums; nothing: X is the whole iteration)
+    """
+    function nj_sums(X,global_sums)
+        if isnothing(global_sums)
+            return (length(X),sum(X))
+        else
+            return (global_sums["r"],Float64.(global_sums["centroid_sum"]))
+        end
+    end
+
+    """
+    Centroids as columns centered on mu = centroid_sum/r, their squared norms and norms
+    """
+    function center_inputs(X,r,centroid_sum)
+        X_centered = stack(X) .- centroid_sum ./ r
+        sq_norms = [sum(abs2,view(X_centered,:,k)) for k in axes(X_centered,2)]
+        return X_centered,sq_norms,sqrt.(sq_norms)
+    end
+
+    """
+    Nearest partner of i among candidates with q below min_q (partner: the best partner so far, 0 = none). Candidates are
+    sorted by |c - mu|, largest first, and the scan stops at the Cauchy-Schwarz bound
+        q[i,v] >= -2*|c_i - mu|*|c_v - mu| - weight*(|c_i - mu|^2 + |c_v - mu|^2), which only rises as |c_v - mu| falls
+    tolerance: relative margin on the bound so rounding never cuts off the true minimum
+    """
+    function nj_nearest(i,candidates,X_centered,sq_norms,norms,weight,min_q;partner=0,tolerance=1e-12)
+        for v in candidates
+            if -2*norms[i]*norms[v]*(1+tolerance) - weight*(sq_norms[i]+sq_norms[v]) >= min_q
+                break
+            end
+            if v == i
+                continue
+            end
+            q = compute_q_cost(X_centered,i,v,sq_norms,weight)
+            if q < min_q
+                min_q = q
+                partner = v
+            end
+        end
+        return partner,min_q
+    end
+
+    """
+    Smallest q over all pairs of order (sorted by |c - mu|, largest first)
+        u's best possible q with a later (smaller) partner is -(2+2*weight)*|c_u - mu|^2, so the scan stops once that reaches the best q
+    """
+    function nj_smallest_q(order,X_centered,sq_norms,norms,weight;tolerance=1e-12)
+        min_q = Inf
+        for (x,u) in enumerate(order)
+            if -(2+2*weight)*sq_norms[u]*(1+tolerance) >= min_q
+                break
+            end
+            _,min_q = nj_nearest(u,view(order,x+1:length(order)),X_centered,sq_norms,norms,weight,min_q;tolerance=tolerance)
+        end
+        return min_q
+    end
+
+    function upper_triangle_percentile(C,p)
+        n = size(C,1)
+        return percentile([C[i,j] for j in 2:n for i in 1:j-1],p)
+    end
+
+    """
+    NJ threshold = percentile p of q over all pairs
+        same arithmetic as the grouping (compute_q_cost), so the threshold is never below the smallest q and that pair always merges
+        p = 0: the smallest q by the pruned search (see nj_smallest_q)
+        r <= 2: the last two objects of the whole tree, whose Q is undefined; threshold = their NJ distance
+    """
+    function nj_threshold(X,spreads,heights,p,global_sums)
+        r,centroid_sum = nj_sums(X,global_sums)
+        if r <= 2
+            return sum(abs2,X[1] .- X[2]) + (spreads[1]+spreads[2]) - (heights[1]+heights[2])
+        end
+        weight = 2/(r-2)
+        X_centered,sq_norms,norms = center_inputs(X,r,centroid_sum)
+        if p == 0
+            return nj_smallest_q(sortperm(norms,rev=true),X_centered,sq_norms,norms,weight)
+        end
+        n = length(X)
+        return percentile([compute_q_cost(X_centered,i,j,sq_norms,weight) for j in 2:n for i in 1:j-1],p)
+    end
+
+    """
+    ward, average: sqrt of percentile p of the cost matrix C (the scale of the recorded merge costs)
+    nj:            percentile p of q (see nj_threshold); C unused
+    """
+    function percentile_threshold(linkage,C,X,spreads,heights,p,global_sums)
+        if linkage == "nj"
+            return nj_threshold(X,spreads,heights,p,global_sums)
+        end
+        return sqrt(upper_triangle_percentile(C,p))
+    end
+
+    function partition_threshold(input_path,linkage,p,global_sums)
         data_dict,info_dict = load_milk_binaries(input_path)
         if length(data_dict) < 2
             return nothing
         end
-        distance_function = map_distance_function(invariant_args["metric"])
-        centroid_linkage = linkage == "ward" || linkage == "average" || linkage == "nj"
-        if (!centroid_linkage && isfile(cache_meta_path(input_path)))
-            cache_dict = load_milk_cache(input_path,data_dict,info_dict.size)
-        else
-            cache_dict = nothing
-        end
-        D,ids,_ = linkage == "nj" ? (nothing,sort!(collect(keys(data_dict))),0) : compute_pairwise_distance_matrix(data_dict,distance_function;cache_dict=cache_dict) # nj: centroids only
+        ids = sort!(collect(keys(data_dict)))
+        X = [Float64.(data_dict[id]) for id in ids]
         sizes = [info_dict.size[id] for id in ids]
-        if centroid_linkage
-            X = [Float64.(data_dict[id]) for id in ids]
-            spreads = [info_dict.spread[id] for id in ids]
-            heights = [info_dict.height[id] for id in ids]
-            _,_,_,threshold = centroid_linkage_costs(linkage,D,X,sizes,spreads,heights,nothing,p,global_sums)
-        elseif invariant_args["size-weighted"]
-            threshold = upper_triangle_percentile(size_weighted_distance_matrix(D,sizes),p)
-        else
-            threshold = upper_triangle_percentile(D,p)
-        end
-        return threshold
+        spreads = [info_dict.spread[id] for id in ids]
+        heights = [info_dict.height[id] for id in ids]
+        C = linkage == "nj" ? nothing : cost_matrix(linkage,X,sizes,spreads)
+        return percentile_threshold(linkage,C,X,spreads,heights,p,global_sums)
     end
 
     function determine_percentile_threshold(pathlist,invariant_args,p;global_sums=nothing,summary=mean)
-        """ distributed
-        """
-        thresholds = pmap(path -> determine_percentile_threshold_process(path,invariant_args,p,global_sums),pathlist)
+        thresholds = pmap(path -> partition_threshold(path,invariant_args["linkage"],p,global_sums),pathlist)
         filtered_thresholds = filter(!isnothing,thresholds)
         if isempty(filtered_thresholds)
             error("Unable to compute threshold due to all partitions having too few objects.")
         end
-        GC.gc() 
+        GC.gc()
         return summary(filtered_thresholds)
     end
-
 end

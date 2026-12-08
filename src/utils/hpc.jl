@@ -112,7 +112,7 @@ module HPC
     settings every array job needs for one iteration's group stratification, written once by the main
     process into the partition directory (instead of passing each one through the job script)
         invariant_args: run-wide settings, fixed for the whole run (built by instantiate_invariant_args in cli.jl)
-            grouping:     linkage, metric, percentile, size-weighted, cache-size
+            grouping:     linkage, metric, percentile
             recursion:    sample-size, partition-size, batch-size, seed
             run:          threads, verbose, keep-intermediate-files, output-dir (the run's output directory)
             HPC:          hpc-mode, job-scheduler, job-account, job-name, job-time, job-memory, environment-path

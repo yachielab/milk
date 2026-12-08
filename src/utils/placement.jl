@@ -6,10 +6,10 @@ module Placement
     using Distributed
     using Distances
 
-    using ..FileHandling: load_groups_as_dictionary,mv_milk_files,metadata_path,load_milk_binary_matrix,
+    using ..FileHandling: load_groups,mv_milk_files,metadata_path,load_milk_binary_matrix,
                           load_milk_group_information,get_threshold,get_iteration,jsonl_path,tree_level_path,write_tree_level
-    using ..Partitioning: generalized_kmeans
-    using ..Linkage: squared_ward_cost
+    using ..Partitioning: kmeans
+    using ..PairwiseComparisons: squared_ward_cost
 
     export ReferenceLevel,
            load_reference_level,
@@ -48,7 +48,7 @@ module Placement
                 error("Iterations of $(label) are not consecutive: $(basename(path)) at position $(index-1)")
             end
         end
-        n_root = parse(Int,split(readline(metadata_path(groups_pathlist[end])),'\t')[6]) # n_groups
+        n_root = parse(Int,split(readline(metadata_path(groups_pathlist[end])),'\t')[5]) # n_groups
         if n_root != 1
             error("Top iteration $(basename(groups_pathlist[end])) has $(n_root) nodes; expected a single root")
         end
@@ -58,7 +58,7 @@ module Placement
 
     function compute_reference_level(ids_path,previous_level)
         """ reference level computed in memory from its groups and the level below (no binaries on disk) """
-        groups = load_groups_as_dictionary(jsonl_path(ids_path))["groups"]
+        groups = load_groups(jsonl_path(ids_path))
         previous_index = Dict(id => i for (i,id) in enumerate(previous_level.ids))
         ids = collect(keys(groups))
         X = Matrix{Float32}(undef,size(previous_level.X,1),length(ids))
@@ -179,7 +179,7 @@ module Placement
         if k == 1
             return [collect(1:n)]
         end
-        _,assignments = generalized_kmeans(X_query,k,SqEuclidean(),rng) # similarity-aware partitioning
+        _,assignments = kmeans(X_query,k,rng) # similarity-aware partitioning
         partition_dict = Dict{Int,Vector{Int}}() # cluster label => query objects
         for (i,assignment) in enumerate(assignments)
             push!(get!(partition_dict,assignment,Int[]),i)
@@ -271,14 +271,14 @@ module Placement
     function recompute_backbone(reference_pathlist,query_mappings_list,unmapped_groups_list,output_dir,label,stage,ids_pathlist;reference_stage=stage)
         """
         New tree levels, bottom-up: each reference node's members plus the query objects mapped to it, and the unmapped
-        groups as new nodes. write_tree_level recomputes centroid, size, spread and radius (existing nodes keep their stage,
+        groups as new nodes. write_tree_level recomputes centroid, size and spread (existing nodes keep their stage,
         new nodes get `stage`). ids_pathlist: input binaries of every cell placed so far.
         """
         tmp_ids_pathlist = String[]
         previous_ids_pathlist = ids_pathlist
         for (index,reference_path) in enumerate(reference_pathlist)
             iteration = index-1 # MILK iterations are 0-based
-            groups = load_groups_as_dictionary(jsonl_path(reference_path))["groups"]
+            groups = load_groups(jsonl_path(reference_path))
             for (query_id,reference_id) in query_mappings_list[index]
                 push!(groups[reference_id],query_id)
             end
