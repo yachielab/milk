@@ -52,10 +52,9 @@ module HPC
         end
 
         job_script *= """
-        milk --group-stratification-mode \\
-        --input-path \$BATCH_DIR \\
-        --stratification-input-dir \$BATCH_DIR \\
-        --stratification-parameters \$PARAMETERS_PATH \\
+        milk stratify \\
+        --input-dir \$BATCH_DIR \\
+        --parameters \$PARAMETERS_PATH \\
         -T $(invariant_args["threads"])
         """
 
