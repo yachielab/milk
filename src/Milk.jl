@@ -82,15 +82,16 @@ module Milk
     function julia_main()::Cint
         try
             args = parse_arguments()
-            n_cpus = args["threads"]
+            validate_args(args) # before workers start: bad flags fail fast
 
-            _ping_workers(n_cpus)
-
-            for p in workers()
-                Distributed.remotecall_eval(Main, p, :(using Milk))
+            if !get(args,"convert-input-only",false)
+                _ping_workers(args["threads"])
+                for p in workers()
+                    Distributed.remotecall_eval(Main, p, :(using Milk))
+                end
             end
 
-            main()
+            main(args)
         catch e
             Base.invokelatest(Base.display_error, e, catch_backtrace())
             return 1

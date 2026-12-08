@@ -213,12 +213,16 @@ module CLI
         end
         args["mode"] = mode
         if mode == "placement" # queries are normalized as the reference tree's input was
-            metric = get(read_run_parameters(abspath(args["reference"])),"metric",nothing)
-            if isnothing(metric)
-                @warn "No milk_run_parameters.json in $(args["reference"]); assuming '--metric euclidean'"
-                metric = "euclidean"
+            args["linkage"] = "ward" # placement extends Ward trees only; recorded so the updated tree can be the next reference
+            args["metric"] = "euclidean"
+            if isdir(args["reference"]) # otherwise validate_args reports it
+                metric = get(read_run_parameters(abspath(args["reference"])),"metric",nothing)
+                if isnothing(metric)
+                    @warn "No milk_run_parameters.json in $(args["reference"]); assuming '--metric euclidean'"
+                else
+                    args["metric"] = metric
+                end
             end
-            args["metric"] = metric
         elseif mode == "incremental"
             args["linkage"] = "ward"
         end
@@ -300,6 +304,10 @@ module CLI
             end
             if abspath(joinpath(args["reference"],"")) == abspath(joinpath(args["output-dir"],""))
                 error("'--output-dir' must differ from '--reference'.")
+            end
+            reference_linkage = get(read_run_parameters(abspath(args["reference"])),"linkage","ward")
+            if reference_linkage != "ward"
+                error("Placement needs a Ward tree; $(args["reference"]) was built with '--linkage $(reference_linkage)'.")
             end
             return
         end
